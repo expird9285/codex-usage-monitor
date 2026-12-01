@@ -23,6 +23,11 @@ const ANTIGRAVITY_ENDPOINTS: &[&str] = &[
     "https://cloudcode-pa.googleapis.com",
 ];
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+/// After a failed Antigravity CLI lookup, use the account quota summary for a while
+/// instead of spawning `agy` on every poll.
+const ANTIGRAVITY_CLI_FAILURE_BACKOFF: Duration = Duration::from_secs(10 * 60);
+static ANTIGRAVITY_CLI_FAILED_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
 
 const MODEL_FALLBACK_CHAIN: &[&str] = &["claude-3-haiku-20240307", "claude-haiku-4-5-20251001"];
 
@@ -246,10 +251,12 @@ fn poll_codex_with(
 }
 
 fn poll_antigravity(group: Option<&str>) -> Result<UsageData, PollError> {
-    if let Some(path) = antigravity_cli_path() {
+    if let Some(path) = antigravity_cli_path().filter(|_| !antigravity_cli_backing_off()) {
         if let Some(usage) = fetch_antigravity_cli_usage(path, group) {
+            set_antigravity_cli_failed_at(None);
             return Ok(usage);
         }
+        set_antigravity_cli_failed_at(Some(std::time::Instant::now()));
         diagnose::log("Antigravity CLI quota lookup failed; trying the account quota summary");
     }
 
@@ -1044,10 +1051,29 @@ fn antigravity_cli_path() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+fn antigravity_cli_backing_off() -> bool {
+    ANTIGRAVITY_CLI_FAILED_AT
+        .lock()
+        .ok()
+        .and_then(|failed_at| *failed_at)
+        .is_some_and(|at| at.elapsed() < ANTIGRAVITY_CLI_FAILURE_BACKOFF)
+}
+
+fn set_antigravity_cli_failed_at(value: Option<std::time::Instant>) {
+    if let Ok(mut failed_at) = ANTIGRAVITY_CLI_FAILED_AT.lock() {
+        *failed_at = value;
+    }
+}
+
 fn fetch_antigravity_cli_usage(path: PathBuf, group: Option<&str>) -> Option<UsageData> {
+    let bin_dir = path.parent()?;
     let mut command = Command::new(&path);
     command
-        .current_dir(path.parent()?)
+        .current_dir(bin_dir)
+        // When `agy --print` cannot refresh its token it starts an interactive OAuth flow
+        // and opens a browser through `rundll32`. Limiting PATH to agy's own folder makes
+        // that launch fail, so a background poll never pops up a login window.
+        .env("PATH", bin_dir)
         .args([
             "--print",
             "/usage",
