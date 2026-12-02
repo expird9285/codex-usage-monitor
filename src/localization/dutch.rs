@@ -106,7 +106,6 @@ pub(super) const STRINGS: Strings = Strings {
     text_12_px: "12 px",
     text_14_px: "14 px",
     text_16_px: "16 px",
-    bar_style: "Balkstijl",
     bar_continuous: "Doorlopend met ronde hoeken",
     bar_segmented: "Segmenten",
     bar_thickness: "Balkdikte",

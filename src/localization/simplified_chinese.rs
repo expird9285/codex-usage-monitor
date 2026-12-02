@@ -107,7 +107,6 @@ pub(super) const STRINGS: Strings = Strings {
     text_12_px: "12 px",
     text_14_px: "14 px",
     text_16_px: "16 px",
-    bar_style: "进度条样式",
     bar_continuous: "连续圆角",
     bar_segmented: "分段",
     bar_thickness: "进度条粗细",

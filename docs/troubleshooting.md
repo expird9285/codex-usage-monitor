@@ -41,7 +41,7 @@ Direct installations and portable copies download only the exact `codex-usage.ex
 
 ## Reset local position without deleting settings
 
-Right-click the taskbar widget or tray icon, open **Settings → General**, and click **Reset position** under **Widget position**. Settings are stored at `%APPDATA%\CodexUsage\settings.json`.
+Right-click the taskbar widget or tray icon, open **Settings → Taskbar**, and click **Reset position** under **Widget position**. Settings are stored at `%APPDATA%\CodexUsage\settings.json`.
 
 ## Start with Windows did not launch after sign-in
 

@@ -61,8 +61,8 @@ const ANIMATION_TICK: u32 = WM_APP + 3;
 const SUBCLASS_ID: usize = 1;
 
 // Layout in 96-DPI pixels.
-const WIDTH: i32 = 900;
-const HEIGHT: i32 = 640;
+const WIDTH: i32 = 960;
+const HEIGHT: i32 = 700;
 const MIN_WIDTH: i32 = 720;
 const MIN_HEIGHT: i32 = 480;
 const CAPTION_HEIGHT: i32 = 44;
@@ -97,7 +97,9 @@ const GLYPH_MINIMIZE: char = '\u{E921}';
 const GLYPH_MAXIMIZE: char = '\u{E922}';
 const GLYPH_RESTORE: char = '\u{E923}';
 const GLYPH_CLOSE: char = '\u{E8BB}';
-const PAGE_GLYPHS: [char; 5] = ['\u{E713}', '\u{E9D2}', '\u{E790}', '\u{EA8F}', '\u{E72E}'];
+const PAGE_GLYPHS: [char; 7] = [
+    '\u{E7F4}', '\u{E8BD}', '\u{E8EC}', '\u{E9D2}', '\u{EA8F}', '\u{E713}', '\u{E72E}',
+];
 
 thread_local! {
     static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
@@ -162,10 +164,9 @@ fn info(text: impl Into<String>) -> Option<Hint> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     Section(String),
-    Preview {
-        appearance: Appearance,
-        system_dark: bool,
-    },
+    WidgetPreview(appearance_preview::WidgetSample),
+    TrayPreview(TrayIconStyle),
+    PopupPreview(appearance_preview::PopupSample),
     Check {
         item: OptionItem,
         checked: bool,
@@ -194,7 +195,11 @@ impl Row {
             Self::Check { hint, .. } | Self::Choice { hint, .. } | Self::Action { hint, .. } => {
                 *hint = value;
             }
-            Self::Section(_) | Self::Note(_) | Self::Preview { .. } => {}
+            Self::Section(_)
+            | Self::Note(_)
+            | Self::WidgetPreview(_)
+            | Self::PopupPreview(_)
+            | Self::TrayPreview(_) => {}
         }
         self
     }
@@ -203,7 +208,11 @@ impl Row {
         match self {
             Self::Check { .. } | Self::Choice { .. } => 1,
             Self::Action { buttons, .. } => buttons.len(),
-            Self::Section(_) | Self::Note(_) | Self::Preview { .. } => 0,
+            Self::Section(_)
+            | Self::Note(_)
+            | Self::WidgetPreview(_)
+            | Self::PopupPreview(_)
+            | Self::TrayPreview(_) => 0,
         }
     }
 
@@ -314,83 +323,135 @@ fn display_label(prefix: &str, index: usize, device: Option<&str>) -> String {
 
 #[derive(Clone, Copy)]
 enum Page {
-    General,
+    Taskbar,
+    Popup,
+    Tray,
     Usage,
-    Appearance,
     Alerts,
+    General,
     Privacy,
 }
 
 impl Page {
-    const ALL: [Self; 5] = [
-        Self::General,
+    const ALL: [Self; 7] = [
+        Self::Taskbar,
+        Self::Popup,
+        Self::Tray,
         Self::Usage,
-        Self::Appearance,
         Self::Alerts,
+        Self::General,
         Self::Privacy,
     ];
 }
 
-fn page_titles(language: LanguageId) -> [&'static str; 5] {
+fn page_titles(language: LanguageId) -> [&'static str; 7] {
     match language {
         LanguageId::English => [
-            "General",
-            "Usage",
-            "Appearance",
+            "Taskbar",
+            "Pop-up",
+            "Notification area",
+            "Services",
             "Alerts",
+            "General",
             "Privacy & updates",
         ],
         LanguageId::Dutch => [
-            "Algemeen",
-            "Gebruik",
-            "Weergave",
+            "Taakbalk",
+            "Pop-up",
+            "Systeemvak",
+            "Diensten",
             "Meldingen",
+            "Algemeen",
             "Privacy en updates",
         ],
         LanguageId::Spanish => [
-            "General",
-            "Uso",
-            "Apariencia",
+            "Barra de tareas",
+            "Ventana emergente",
+            "Área de notificación",
+            "Servicios",
             "Avisos",
+            "General",
             "Privacidad y actualizaciones",
         ],
         LanguageId::French => [
-            "Général",
-            "Utilisation",
-            "Apparence",
+            "Barre des tâches",
+            "Fenêtre contextuelle",
+            "Zone de notification",
+            "Services",
             "Alertes",
+            "Général",
             "Confidentialité et mises à jour",
         ],
         LanguageId::German => [
-            "Allgemein",
-            "Nutzung",
-            "Darstellung",
+            "Taskleiste",
+            "Pop-up",
+            "Infobereich",
+            "Dienste",
             "Hinweise",
+            "Allgemein",
             "Datenschutz & Updates",
         ],
         LanguageId::Italian => [
-            "Generali",
-            "Utilizzo",
-            "Aspetto",
+            "Barra delle applicazioni",
+            "Popup",
+            "Area di notifica",
+            "Servizi",
             "Avvisi",
+            "Generali",
             "Privacy e aggiornamenti",
         ],
-        LanguageId::Japanese => ["一般", "使用量", "外観", "通知", "プライバシーと更新"],
-        LanguageId::Korean => ["일반", "사용량", "모양", "알림", "개인정보 및 업데이트"],
-        LanguageId::SimplifiedChinese => ["常规", "用量", "外观", "提醒", "隐私与更新"],
-        LanguageId::TraditionalChinese => ["一般", "用量", "外觀", "通知", "隱私與更新"],
+        LanguageId::Japanese => [
+            "タスクバー",
+            "ポップアップ",
+            "通知領域",
+            "サービス",
+            "通知",
+            "一般",
+            "プライバシーと更新",
+        ],
+        LanguageId::Korean => [
+            "작업표시줄",
+            "팝업",
+            "알림 영역",
+            "서비스",
+            "알림",
+            "일반",
+            "개인정보 및 업데이트",
+        ],
+        LanguageId::SimplifiedChinese => [
+            "任务栏",
+            "弹出卡片",
+            "通知区域",
+            "服务",
+            "提醒",
+            "常规",
+            "隐私与更新",
+        ],
+        LanguageId::TraditionalChinese => [
+            "工作列",
+            "彈出卡片",
+            "通知區域",
+            "服務",
+            "通知",
+            "一般",
+            "隱私與更新",
+        ],
         LanguageId::Russian => [
-            "Общие",
-            "Использование",
-            "Оформление",
+            "Панель задач",
+            "Всплывающее окно",
+            "Область уведомлений",
+            "Сервисы",
             "Уведомления",
+            "Общие",
             "Конфиденциальность",
         ],
         LanguageId::PortugueseBrazil => [
-            "Geral",
-            "Uso",
-            "Aparência",
+            "Barra de tarefas",
+            "Pop-up",
+            "Área de notificação",
+            "Serviços",
             "Alertas",
+            "Geral",
             "Privacidade e atualizações",
         ],
     }
@@ -408,22 +469,6 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
             let selected_language = s
                 .language_override
                 .map_or(IDM_LANG_SYSTEM, language_command);
-            let taskbars = native_interop::find_taskbars();
-            let displays = taskbars
-                .iter()
-                .enumerate()
-                .map(|(index, taskbar)| {
-                    let device = native_interop::taskbar_monitor_device(taskbar);
-                    OptionItem {
-                        label: display_label(strings.display_label, index, device.as_deref()),
-                        action: Some(Action::Display(taskbar.hwnd)),
-                        swatch: None,
-                    }
-                })
-                .collect();
-            let selected_display = taskbars
-                .iter()
-                .position(|bar| Some(bar.hwnd) == s.taskbar_hwnd);
             let startup = startup_status();
             let startup_hint = if STARTUP_WRITE_FAILED.load(Ordering::Relaxed) {
                 Some(Hint::Warning(strings.startup_write_failed.into()))
@@ -449,7 +494,7 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                 )
                 .hint(startup_hint)
             };
-            let mut result = vec![
+            vec![
                 choice(
                     strings.settings_theme,
                     &[
@@ -465,39 +510,7 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                 ),
                 choice(strings.language, &values, selected_language),
                 startup_row,
-                section(strings.taskbar_widget_section),
-                check(
-                    strings.show_widget,
-                    tray_icon::IDM_TOGGLE_WIDGET,
-                    s.widget_visible,
-                )
-                .hint(info(strings.show_widget_hint)),
-                check(strings.anchor_left, IDM_ANCHOR_LEFT, s.anchor_left)
-                    .hint(info(strings.anchor_left_hint)),
-            ];
-            if !taskbars.is_empty() {
-                let several = taskbars.len() > 1;
-                result.push(Row::Choice {
-                    label: strings.display_label.into(),
-                    items: displays,
-                    selected: selected_display.unwrap_or(0),
-                    enabled: several,
-                    hint: info(if several {
-                        strings.display_hint
-                    } else {
-                        strings.single_taskbar_hint
-                    }),
-                });
-            }
-            result.push(action(
-                strings.widget_position,
-                info(strings.widget_position_hint),
-                vec![OptionItem::command(
-                    strings.reset_position,
-                    IDM_RESET_POSITION,
-                )],
-            ));
-            result
+            ]
         }
         Page::Usage => {
             let providers = [s.show_codex, s.show_claude_code, s.show_antigravity];
@@ -541,7 +554,6 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                     swatch: None,
                 })
                 .collect();
-            let one_window = info(strings.keep_one_quota_hint);
             vec![
                 section(strings.models),
                 provider(
@@ -591,215 +603,11 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                     s.adaptive_refresh,
                 )
                 .hint(info(strings.adaptive_refresh_hint)),
-                section(strings.display_section),
-                limited_check(
-                    strings.show_session_quota,
-                    IDM_SHOW_SESSION_WINDOW,
-                    s.show_session_window,
-                    s.show_weekly_window,
-                )
-                .hint(if s.show_weekly_window {
-                    None
-                } else {
-                    one_window.clone()
-                }),
-                limited_check(
-                    strings.show_weekly_quota,
-                    IDM_SHOW_WEEKLY_WINDOW,
-                    s.show_weekly_window,
-                    s.show_session_window,
-                )
-                .hint(if s.show_session_window {
-                    None
-                } else {
-                    one_window
-                }),
-                choice(
-                    strings.quota_value,
-                    &[
-                        (IDM_QUOTA_REMAINING, strings.quota_remaining),
-                        (IDM_QUOTA_USED, strings.quota_used),
-                    ],
-                    if s.quota_display_mode == QuotaDisplayMode::Used {
-                        IDM_QUOTA_USED
-                    } else {
-                        IDM_QUOTA_REMAINING
-                    },
-                ),
             ]
         }
-        Page::Appearance => {
-            let a = s.appearance;
-            let mut result = vec![
-                Row::Preview {
-                    appearance: a,
-                    system_dark: s.is_dark,
-                },
-                section(strings.widget_style_section),
-                choice(
-                    strings.background_style,
-                    &[
-                        (IDM_PALETTE_SYSTEM, strings.palette_system),
-                        (IDM_PALETTE_DARK, strings.palette_dark),
-                        (IDM_PALETTE_LIGHT, strings.palette_light),
-                    ],
-                    match a.palette {
-                        Palette::System => IDM_PALETTE_SYSTEM,
-                        Palette::HighContrastDark => IDM_PALETTE_DARK,
-                        Palette::HighContrastLight => IDM_PALETTE_LIGHT,
-                    },
-                ),
-                choice(
-                    strings.bar_style,
-                    &[
-                        (IDM_BAR_CONTINUOUS, strings.bar_continuous),
-                        (IDM_BAR_SEGMENTED, strings.bar_segmented),
-                        (IDM_BAR_DOTS, strings.bar_dots),
-                        (IDM_BAR_BATTERY, strings.bar_battery),
-                        (IDM_BAR_RING, strings.bar_ring),
-                    ],
-                    match a.bar_style {
-                        BarStyle::Continuous => IDM_BAR_CONTINUOUS,
-                        BarStyle::Segmented => IDM_BAR_SEGMENTED,
-                        BarStyle::Dots => IDM_BAR_DOTS,
-                        BarStyle::Battery => IDM_BAR_BATTERY,
-                        BarStyle::Ring => IDM_BAR_RING,
-                    },
-                ),
-                choice(
-                    strings.bar_thickness,
-                    &[
-                        (IDM_BAR_THIN, strings.bar_thin),
-                        (IDM_BAR_MEDIUM, strings.bar_medium),
-                        (IDM_BAR_THICK, strings.bar_thick),
-                    ],
-                    match a.bar_thickness {
-                        BarThickness::Thin => IDM_BAR_THIN,
-                        BarThickness::Medium => IDM_BAR_MEDIUM,
-                        BarThickness::Thick => IDM_BAR_THICK,
-                    },
-                ),
-                Row::Choice {
-                    label: strings.ring_size.into(),
-                    items: vec![
-                        OptionItem::command(strings.ring_small, IDM_RING_SMALL),
-                        OptionItem::command(strings.ring_medium, IDM_RING_MEDIUM),
-                        OptionItem::command(strings.ring_large, IDM_RING_LARGE),
-                    ],
-                    selected: match a.ring_size {
-                        RingSize::Small => 0,
-                        RingSize::Medium => 1,
-                        RingSize::Large => 2,
-                    },
-                    enabled: a.bar_style == BarStyle::Ring,
-                    hint: None,
-                },
-                choice(
-                    strings.text_size,
-                    &[
-                        (IDM_FONT_12, strings.text_12_px),
-                        (IDM_FONT_14, strings.text_14_px),
-                        (IDM_FONT_16, strings.text_16_px),
-                    ],
-                    match a.font_size {
-                        FontSize::Px12 => IDM_FONT_12,
-                        FontSize::Px14 => IDM_FONT_14,
-                        FontSize::Px16 => IDM_FONT_16,
-                    },
-                ),
-                check(
-                    strings.show_provider_logos,
-                    IDM_PROVIDER_LOGOS,
-                    !a.hide_provider_logos,
-                ),
-                check(
-                    strings.show_period_labels,
-                    IDM_PERIOD_LABELS,
-                    !a.hide_period_labels,
-                ),
-                Row::Choice {
-                    label: strings.percentage_position.into(),
-                    items: vec![
-                        OptionItem::command(
-                            strings.percentage_outside_battery,
-                            IDM_PERCENT_OUTSIDE_BATTERY,
-                        ),
-                        OptionItem::command(
-                            strings.percentage_inside_battery,
-                            IDM_PERCENT_INSIDE_BATTERY,
-                        ),
-                    ],
-                    selected: usize::from(a.shows_percent_in_battery()),
-                    enabled: a.bar_style == BarStyle::Battery,
-                    hint: None,
-                },
-                choice(
-                    strings.reset_time_display,
-                    &[
-                        (IDM_RESET_COUNTDOWN, strings.reset_countdown),
-                        (IDM_RESET_CLOCK, strings.reset_clock),
-                    ],
-                    match a.reset_time_display {
-                        ResetTimeDisplay::Countdown => IDM_RESET_COUNTDOWN,
-                        ResetTimeDisplay::Clock => IDM_RESET_CLOCK,
-                    },
-                ),
-                section(strings.colors_section),
-                choice(
-                    strings.color_mode,
-                    &[
-                        (IDM_COLOR_BRAND, strings.color_brand),
-                        (IDM_COLOR_REMAINING, strings.color_remaining),
-                        (IDM_COLOR_SINGLE, strings.color_single),
-                    ],
-                    match a.color_mode {
-                        ColorMode::Brand => IDM_COLOR_BRAND,
-                        ColorMode::Remaining => IDM_COLOR_REMAINING,
-                        ColorMode::Single => IDM_COLOR_SINGLE,
-                    },
-                ),
-            ];
-            if a.color_mode == ColorMode::Single {
-                let mut selected = 0;
-                let items = SingleColor::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, color)| {
-                        if color == a.single_color {
-                            selected = index;
-                        }
-                        let name = match color {
-                            SingleColor::Glacier => strings.color_glacier,
-                            SingleColor::Lilac => strings.color_lilac,
-                            SingleColor::Clay => strings.color_clay,
-                            SingleColor::Rose => strings.color_rose,
-                            SingleColor::Neutral => strings.color_neutral,
-                        };
-                        OptionItem::command(name, IDM_SINGLE_COLOR_FIRST + index as u16)
-                            .with_swatch(color.bar(a.is_dark(s.is_dark)))
-                    })
-                    .collect();
-                result.push(Row::Choice {
-                    label: strings.single_color.into(),
-                    items,
-                    selected,
-                    enabled: true,
-                    hint: None,
-                });
-            }
-            result.extend([
-                section(strings.reset_section),
-                action(
-                    strings.quick_looks,
-                    info(strings.quick_looks_hint),
-                    vec![
-                        OptionItem::command(strings.translucent_dark, IDM_APPEARANCE_RECOMMENDED),
-                        OptionItem::command(strings.restore_defaults, IDM_APPEARANCE_RESET),
-                    ],
-                ),
-            ]);
-            result
-        }
+        Page::Taskbar => taskbar_rows(s),
+        Page::Popup => popup_rows(s),
+        Page::Tray => tray_rows(s),
         Page::Alerts => {
             let alert_10 = strings
                 .alert_remaining
@@ -867,6 +675,369 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
             result
         }
     }
+}
+
+fn taskbar_rows(s: &AppState) -> Vec<Row> {
+    let strings = s.language.strings();
+    let lang = s.language.tip_lang();
+    let a = s.appearance;
+    let ring = a.bar_style == BarStyle::Ring;
+    let one_window = info(strings.keep_one_quota_hint);
+    let mut result = vec![
+        check(
+            strings.show_widget,
+            tray_icon::IDM_TOGGLE_WIDGET,
+            s.widget_visible,
+        )
+        .hint(info(strings.show_widget_hint)),
+        choice(
+            strings.widget_style_section,
+            &[
+                (IDM_BAR_CONTINUOUS, strings.bar_continuous),
+                (IDM_BAR_SEGMENTED, strings.bar_segmented),
+                (IDM_BAR_DOTS, strings.bar_dots),
+                (IDM_BAR_BATTERY, strings.bar_battery),
+                (IDM_BAR_RING, strings.bar_ring),
+            ],
+            match a.bar_style {
+                BarStyle::Continuous => IDM_BAR_CONTINUOUS,
+                BarStyle::Segmented => IDM_BAR_SEGMENTED,
+                BarStyle::Dots => IDM_BAR_DOTS,
+                BarStyle::Battery => IDM_BAR_BATTERY,
+                BarStyle::Ring => IDM_BAR_RING,
+            },
+        ),
+        Row::WidgetPreview(appearance_preview::WidgetSample::from_state(s)),
+        choice(
+            if ring {
+                lang.pick("圆环线宽", "링 두께", "Ring thickness")
+            } else {
+                strings.bar_thickness
+            },
+            &[
+                (IDM_BAR_THIN, strings.bar_thin),
+                (IDM_BAR_MEDIUM, strings.bar_medium),
+                (IDM_BAR_THICK, strings.bar_thick),
+            ],
+            match a.bar_thickness {
+                BarThickness::Thin => IDM_BAR_THIN,
+                BarThickness::Medium => IDM_BAR_MEDIUM,
+                BarThickness::Thick => IDM_BAR_THICK,
+            },
+        ),
+    ];
+    if ring {
+        result.push(Row::Choice {
+            label: strings.ring_size.into(),
+            items: vec![
+                OptionItem::command(strings.ring_small, IDM_RING_SMALL),
+                OptionItem::command(strings.ring_medium, IDM_RING_MEDIUM),
+                OptionItem::command(strings.ring_large, IDM_RING_LARGE),
+            ],
+            selected: match a.ring_size {
+                RingSize::Small => 0,
+                RingSize::Medium => 1,
+                RingSize::Large => 2,
+            },
+            enabled: true,
+            hint: None,
+        });
+    } else {
+        result.push(choice(
+            strings.text_size,
+            &[
+                (IDM_FONT_12, strings.text_12_px),
+                (IDM_FONT_14, strings.text_14_px),
+                (IDM_FONT_16, strings.text_16_px),
+            ],
+            match a.font_size {
+                FontSize::Px12 => IDM_FONT_12,
+                FontSize::Px14 => IDM_FONT_14,
+                FontSize::Px16 => IDM_FONT_16,
+            },
+        ));
+    }
+    result.extend([
+        check(
+            strings.show_provider_logos,
+            IDM_PROVIDER_LOGOS,
+            !a.hide_provider_logos,
+        ),
+        section(strings.display_section),
+        limited_check(
+            strings.show_session_quota,
+            IDM_SHOW_SESSION_WINDOW,
+            s.show_session_window,
+            s.show_weekly_window,
+        )
+        .hint(if s.show_weekly_window {
+            None
+        } else {
+            one_window.clone()
+        }),
+        limited_check(
+            strings.show_weekly_quota,
+            IDM_SHOW_WEEKLY_WINDOW,
+            s.show_weekly_window,
+            s.show_session_window,
+        )
+        .hint(if s.show_session_window {
+            None
+        } else {
+            one_window
+        }),
+    ]);
+    if !ring {
+        result.extend([
+            check(
+                strings.show_period_labels,
+                IDM_PERIOD_LABELS,
+                !a.hide_period_labels,
+            ),
+            choice(
+                strings.quota_value,
+                &[
+                    (IDM_QUOTA_REMAINING, strings.quota_remaining),
+                    (IDM_QUOTA_USED, strings.quota_used),
+                ],
+                if s.quota_display_mode == QuotaDisplayMode::Used {
+                    IDM_QUOTA_USED
+                } else {
+                    IDM_QUOTA_REMAINING
+                },
+            ),
+            choice(
+                strings.reset_time_display,
+                &[
+                    (IDM_RESET_COUNTDOWN, strings.reset_countdown),
+                    (IDM_RESET_CLOCK, strings.reset_clock),
+                ],
+                match a.reset_time_display {
+                    ResetTimeDisplay::Countdown => IDM_RESET_COUNTDOWN,
+                    ResetTimeDisplay::Clock => IDM_RESET_CLOCK,
+                },
+            ),
+        ]);
+    }
+    if a.bar_style == BarStyle::Battery {
+        result.push(Row::Choice {
+            label: strings.percentage_position.into(),
+            items: vec![
+                OptionItem::command(
+                    strings.percentage_outside_battery,
+                    IDM_PERCENT_OUTSIDE_BATTERY,
+                ),
+                OptionItem::command(
+                    strings.percentage_inside_battery,
+                    IDM_PERCENT_INSIDE_BATTERY,
+                ),
+            ],
+            selected: usize::from(a.shows_percent_in_battery()),
+            enabled: true,
+            hint: None,
+        });
+    }
+    result.extend([
+        section(strings.colors_section),
+        choice(
+            strings.background_style,
+            &[
+                (IDM_PALETTE_SYSTEM, strings.palette_system),
+                (IDM_PALETTE_DARK, strings.palette_dark),
+                (IDM_PALETTE_LIGHT, strings.palette_light),
+            ],
+            match a.palette {
+                Palette::System => IDM_PALETTE_SYSTEM,
+                Palette::HighContrastDark => IDM_PALETTE_DARK,
+                Palette::HighContrastLight => IDM_PALETTE_LIGHT,
+            },
+        ),
+        choice(
+            strings.color_mode,
+            &[
+                (IDM_COLOR_BRAND, strings.color_brand),
+                (IDM_COLOR_REMAINING, strings.color_remaining),
+                (IDM_COLOR_SINGLE, strings.color_single),
+            ],
+            match a.color_mode {
+                ColorMode::Brand => IDM_COLOR_BRAND,
+                ColorMode::Remaining => IDM_COLOR_REMAINING,
+                ColorMode::Single => IDM_COLOR_SINGLE,
+            },
+        ),
+    ]);
+    if a.color_mode == ColorMode::Single {
+        let mut selected = 0;
+        let items = SingleColor::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, color)| {
+                if color == a.single_color {
+                    selected = index;
+                }
+                let name = match color {
+                    SingleColor::Glacier => strings.color_glacier,
+                    SingleColor::Lilac => strings.color_lilac,
+                    SingleColor::Clay => strings.color_clay,
+                    SingleColor::Rose => strings.color_rose,
+                    SingleColor::Neutral => strings.color_neutral,
+                };
+                OptionItem::command(name, IDM_SINGLE_COLOR_FIRST + index as u16)
+                    .with_swatch(color.bar(a.is_dark(s.is_dark)))
+            })
+            .collect();
+        result.push(Row::Choice {
+            label: strings.single_color.into(),
+            items,
+            selected,
+            enabled: true,
+            hint: None,
+        });
+    }
+    let taskbars = native_interop::find_taskbars();
+    let displays = taskbars
+        .iter()
+        .enumerate()
+        .map(|(index, taskbar)| {
+            let device = native_interop::taskbar_monitor_device(taskbar);
+            OptionItem {
+                label: display_label(strings.display_label, index, device.as_deref()),
+                action: Some(Action::Display(taskbar.hwnd)),
+                swatch: None,
+            }
+        })
+        .collect();
+    let selected_display = taskbars
+        .iter()
+        .position(|bar| Some(bar.hwnd) == s.taskbar_hwnd);
+    result.extend([
+        section(strings.taskbar_widget_section),
+        check(strings.anchor_left, IDM_ANCHOR_LEFT, s.anchor_left)
+            .hint(info(strings.anchor_left_hint)),
+    ]);
+    if !taskbars.is_empty() {
+        let several = taskbars.len() > 1;
+        result.push(Row::Choice {
+            label: strings.display_label.into(),
+            items: displays,
+            selected: selected_display.unwrap_or(0),
+            enabled: several,
+            hint: info(if several {
+                strings.display_hint
+            } else {
+                strings.single_taskbar_hint
+            }),
+        });
+    }
+    result.push(action(
+        strings.widget_position,
+        info(strings.widget_position_hint),
+        vec![OptionItem::command(
+            strings.reset_position,
+            IDM_RESET_POSITION,
+        )],
+    ));
+    result.extend([
+        section(strings.reset_section),
+        action(
+            strings.quick_looks,
+            info(strings.quick_looks_hint),
+            vec![
+                OptionItem::command(strings.translucent_dark, IDM_APPEARANCE_RECOMMENDED),
+                OptionItem::command(strings.restore_defaults, IDM_APPEARANCE_RESET),
+            ],
+        ),
+    ]);
+    result
+}
+
+fn tray_rows(s: &AppState) -> Vec<Row> {
+    let lang = s.language.tip_lang();
+    vec![
+        choice(
+            lang.pick("托盘图标", "트레이 아이콘", "Tray icon"),
+            &[
+                (IDM_TRAY_RING, lang.pick("用量圆环", "사용량 링", "Usage ring")),
+                (IDM_TRAY_APP_ICON, lang.pick("应用图标", "앱 아이콘", "App icon")),
+            ],
+            match s.tray_icon_style {
+                TrayIconStyle::UsageRing => IDM_TRAY_RING,
+                TrayIconStyle::AppIcon => IDM_TRAY_APP_ICON,
+            },
+        ).hint(info(lang.pick(
+            "上半环显示 5 小时剩余额度，下半环显示每周剩余额度。",
+            "위쪽 반원은 5시간, 아래쪽 반원은 주간 잔여 한도를 표시합니다.",
+            "The upper half shows 5-hour quota left. The lower half shows weekly quota left.",
+        ))),
+        Row::TrayPreview(s.tray_icon_style),
+        Row::Note(Hint::Info(lang.pick(
+            "悬停可查看已启用服务的用量摘要。单击可显示或隐藏任务栏部件。",
+            "마우스를 올리면 켜둔 서비스의 한도 요약을 볼 수 있습니다. 클릭하면 작업표시줄 위젯을 켜거나 끕니다.",
+            "Hover to see a quota summary for enabled services. Click to show or hide the taskbar widget.",
+        ).into())),
+    ]
+}
+
+fn popup_rows(s: &AppState) -> Vec<Row> {
+    let lang = s.language.tip_lang();
+    let ring = s.appearance.bar_style == BarStyle::Ring;
+    let mut result = vec![
+        Row::Note(Hint::Info(if ring {
+            if s.appearance.hide_provider_logos {
+                lang.pick(
+                    "将鼠标悬停在圆环上可查看剩余额度和重置时间。",
+                    "링에 마우스를 올리면 남은 한도와 초기화 시간을 볼 수 있습니다.",
+                    "Hover over a ring to see remaining quota and reset times.",
+                )
+            } else {
+                lang.pick(
+                    "悬停查看剩余额度和重置时间。点击服务标志可固定卡片。",
+                    "링에 마우스를 올리면 남은 한도와 초기화 시간이 표시됩니다. 서비스 로고를 클릭하면 팝업이 고정됩니다.",
+                    "Hover for remaining quota and reset times. Click a provider logo to pin the card.",
+                )
+            }
+        } else {
+            lang.pick(
+                "将鼠标悬停在部件上可查看重置时间和刷新状态。",
+                "위젯에 마우스를 올리면 툴팁에 초기화 시간과 새로 고침 상태가 표시됩니다.",
+                "Hover over the widget to see reset times and refresh status in a tooltip.",
+            )
+        }.into())),
+        check(reset_ticket_label(lang), IDM_POPUP_RESET_TICKETS, s.popup.reset_tickets)
+            .hint(info(lang.pick(
+                "显示 Codex 和 Claude Code 报告的剩余次数与可用状态。",
+                "Codex와 Claude Code에서 제공하는 리셋권 수량과 사용 가능 여부를 표시합니다.",
+                "Show the count and availability reported by Codex and Claude Code.",
+            ))),
+        check(
+            lang.pick("累计用量", "누적 사용량", "All-time usage"),
+            IDM_POPUP_ALL_TIME_USAGE,
+            s.popup.all_time_usage,
+        ).hint(info(lang.pick(
+            "根据此电脑上的记录显示 token 数和估算 API 费用。",
+            "이 PC의 기록을 바탕으로 토큰 수와 API 환산 비용을 표시합니다.",
+            "Show token totals and estimated API cost from logs on this PC.",
+        ))),
+    ];
+    let sample = appearance_preview::PopupSample::from_state(s);
+    if ring {
+        result.push(Row::PopupPreview(sample));
+    } else {
+        result.push(section(preview_title(s.language)));
+        result.push(action(
+            sample.provider_name(),
+            info(sample.tooltip(s.language)),
+            Vec::new(),
+        ));
+    }
+    result
+}
+
+fn preview_title(language: LanguageId) -> String {
+    let sample = language
+        .tip_lang()
+        .pick("示例数据", "예시 데이터", "Sample data");
+    format!("{} · {sample}", language.strings().appearance_preview)
 }
 
 /// The installed version, the update status, and the next update action.
@@ -2191,8 +2362,7 @@ impl Drop for TransitionTrace {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PreviewKey {
-    appearance: Appearance,
-    system_dark: bool,
+    sample: appearance_preview::WidgetSample,
     language: LanguageId,
     widget_dpi: u32,
 }
@@ -2467,7 +2637,7 @@ impl Panel {
             && self.save_failed == save_failed
             && self.rows == next
         {
-            if matches!(Page::ALL[self.page], Page::Appearance)
+            if matches!(Page::ALL[self.page], Page::Taskbar)
                 && self
                     .preview
                     .get_mut()
@@ -2788,12 +2958,22 @@ impl Panel {
                         Vec::new(),
                     )
                 }
-                Row::Preview { .. } => {
+                Row::WidgetPreview(_) | Row::PopupPreview(_) | Row::TrayPreview(_) => {
+                    let height = if let Row::PopupPreview(sample) = row {
+                        crate::ring_card::preview_height(&sample.card(
+                            self.language.unwrap_or(LanguageId::English),
+                            f64::from(self.dpi) / 96.0,
+                        ))
+                    } else if matches!(row, Row::TrayPreview(_)) {
+                        self.px(88)
+                    } else {
+                        self.px(WIDGET_HEIGHT + 8)
+                    };
                     let rect = RECT {
                         left,
                         top: y,
                         right,
-                        bottom: y + self.px(WIDGET_HEIGHT + 54),
+                        bottom: y + self.px(44) + height,
                     };
                     y = rect.bottom + self.px(CARD_GAP);
                     (
@@ -3604,7 +3784,11 @@ impl Panel {
             for (row, frame) in self.rows.iter().zip(&self.frames) {
                 if matches!(
                     row,
-                    Row::Choice { .. } | Row::Action { .. } | Row::Preview { .. }
+                    Row::Choice { .. }
+                        | Row::Action { .. }
+                        | Row::WidgetPreview(_)
+                        | Row::PopupPreview(_)
+                        | Row::TrayPreview(_)
                 ) {
                     let rect = translated(frame.rect, x_offset, -scroll);
                     if has_area(intersection(rect, visible)) {
@@ -3676,15 +3860,12 @@ impl Panel {
                     },
                     DT_SINGLELINE | DT_BOTTOM | DT_END_ELLIPSIS,
                 ),
-                Row::Preview {
-                    appearance,
-                    system_dark,
-                } => {
+                Row::WidgetPreview(_) | Row::PopupPreview(_) | Row::TrayPreview(_) => {
                     draw_text(
                         dc,
                         self.fonts.strong,
                         theme.text,
-                        language.strings().appearance_preview,
+                        &preview_title(language),
                         RECT {
                             left: rect.left + self.px(CARD_PAD),
                             right: rect.right - self.px(CARD_PAD),
@@ -3693,18 +3874,26 @@ impl Panel {
                         },
                         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                     );
-                    self.draw_preview(
-                        dc,
-                        RECT {
-                            left: rect.left + self.px(CARD_PAD),
-                            right: rect.right - self.px(CARD_PAD),
-                            top: rect.top + self.px(34),
-                            bottom: rect.bottom - self.px(12),
-                        },
-                        *appearance,
-                        *system_dark,
-                        language,
-                    );
+                    let area = RECT {
+                        left: rect.left + self.px(CARD_PAD),
+                        right: rect.right - self.px(CARD_PAD),
+                        top: rect.top + self.px(34),
+                        bottom: rect.bottom - self.px(10),
+                    };
+                    match row {
+                        Row::WidgetPreview(sample) => {
+                            self.draw_preview(dc, area, *sample, language)
+                        }
+                        Row::TrayPreview(style) => {
+                            self.draw_tray_preview(dc, area, *style, language)
+                        }
+                        Row::PopupPreview(sample) => crate::ring_card::paint_preview(
+                            dc,
+                            &sample.card(language, f64::from(self.dpi) / 96.0),
+                            area,
+                        ),
+                        _ => unreachable!(),
+                    }
                 }
                 Row::Note(hint) => draw_text(
                     dc,
@@ -3854,12 +4043,56 @@ impl Panel {
         let _ = InvalidateRect(self.hwnd, Some(&rect), false);
     }
 
+    unsafe fn draw_tray_preview(
+        &self,
+        dc: HDC,
+        area: RECT,
+        style: TrayIconStyle,
+        language: LanguageId,
+    ) {
+        let values = tray_icon::RingValues {
+            session: Some(0.74),
+            weekly: Some(0.60),
+        };
+        let icon = match style {
+            TrayIconStyle::UsageRing => tray_icon::create_ring_icon(self.hwnd, values),
+            TrayIconStyle::AppIcon => tray_icon::create_icon(),
+        };
+        let size = self.px(16);
+        let _ = DrawIconEx(
+            dc,
+            (area.left + area.right - size) / 2,
+            area.top + self.px(4),
+            icon,
+            size,
+            size,
+            0,
+            None,
+            DI_NORMAL,
+        );
+        let _ = DestroyIcon(icon);
+        for (index, value) in [values.session, values.weekly].into_iter().enumerate() {
+            let top = area.top + self.px(30 + 20 * index as i32);
+            draw_text(
+                dc,
+                self.fonts.body,
+                self.theme.text,
+                &tray_quota_line(language.tip_lang(), index == 1, value),
+                RECT {
+                    top,
+                    bottom: top + self.px(20),
+                    ..area
+                },
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+        }
+    }
+
     unsafe fn draw_preview(
         &self,
         dc: HDC,
         area: RECT,
-        appearance: Appearance,
-        system_dark: bool,
+        sample: appearance_preview::WidgetSample,
         language: LanguageId,
     ) {
         let available = area.right - area.left;
@@ -3867,32 +4100,30 @@ impl Panel {
             return;
         }
         let key = PreviewKey {
-            appearance,
-            system_dark,
+            sample,
             language,
             widget_dpi: CURRENT_DPI.load(Ordering::Relaxed),
         };
         let mut cache = self.preview.borrow_mut();
         if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
-            let width = total_widget_width_for(3, language, appearance);
-            let height = sc(WIDGET_HEIGHT);
-            *cache = Bitmap::new(width, height).map(|bitmap| {
-                appearance_preview::paint_sample(
-                    bitmap.dc,
-                    width,
-                    height,
-                    appearance,
-                    system_dark,
-                    language,
-                );
+            let (width, height) = sample.size(language);
+            *cache = Bitmap::new(width, height).map(|mut bitmap| {
+                sample.paint(bitmap.dc, bitmap.pixels_mut(), (width, height), language);
                 (key, bitmap)
             });
         }
         let Some((_, bitmap)) = cache.as_ref() else {
             return;
         };
-        let width = bitmap.width.min(available);
-        let height = bitmap.height * width / bitmap.width;
+        let available_height = area.bottom - area.top;
+        let width = bitmap
+            .width
+            .min(available)
+            .min(bitmap.width * available_height / bitmap.height);
+        if width <= 0 {
+            return;
+        }
+        let height = (bitmap.height * width / bitmap.width).max(1);
         let left = area.left + (available - width) / 2;
         let top = area.top + (area.bottom - area.top - height) / 2;
         if width == bitmap.width {
@@ -4190,7 +4421,11 @@ impl Panel {
                     state,
                 );
             }
-            Row::Section(_) | Row::Note(_) | Row::Preview { .. } => {}
+            Row::Section(_)
+            | Row::Note(_)
+            | Row::WidgetPreview(_)
+            | Row::PopupPreview(_)
+            | Row::TrayPreview(_) => {}
         }
     }
 
@@ -4426,6 +4661,19 @@ impl Panel {
                 };
                 canvas.fill(pill, radius, opaque(bg));
             }
+            if selected {
+                let top = (pill.top + pill.bottom - self.px(16)) / 2;
+                canvas.fill(
+                    RECT {
+                        left: pill.left,
+                        top,
+                        right: pill.left + self.px(3),
+                        bottom: top + self.px(16),
+                    },
+                    self.pxf(1.5),
+                    opaque(theme.accent),
+                );
+            }
             if focused {
                 canvas.stroke(pill, radius, opaque(theme.text), self.pxf(2.0));
             }
@@ -4572,7 +4820,11 @@ unsafe fn update_row(row: &Row, controls: &[HWND]) {
                 set_text(control, &item.label);
             }
         }
-        Row::Section(_) | Row::Note(_) | Row::Preview { .. } => {}
+        Row::Section(_)
+        | Row::Note(_)
+        | Row::WidgetPreview(_)
+        | Row::PopupPreview(_)
+        | Row::TrayPreview(_) => {}
     }
     for (column, &control) in controls.iter().enumerate() {
         let _ = EnableWindow(control, row.control_enabled(column));
@@ -5622,6 +5874,8 @@ mod tests {
                     language_override: Some(snapshot_language),
                     language: snapshot_language,
                     appearance: Appearance::default(),
+                    tray_icon_style: TrayIconStyle::default(),
+                    popup: PopupSettings::default(),
                     quota_display_mode: QuotaDisplayMode::Remaining,
                     settings_theme: SettingsTheme::Light,
                     install_channel: InstallChannel::Portable,
@@ -5727,6 +5981,10 @@ mod tests {
             with_panel(|p| p.sync(true));
 
             // 1. Light General page
+            with_panel(|p| {
+                p.page = Page::General as usize;
+                p.sync(true);
+            });
             let light_general = with_panel(|p| p.capture_window()).flatten().unwrap();
             save_bmp(&dir.join("01-general-light.bmp"), &light_general);
             let width_general = with_panel(|p| p.content_right - p.content_left).unwrap();
@@ -5746,11 +6004,11 @@ mod tests {
                 s.is_dark = false;
             }
             with_panel(|p| {
-                p.page = 2;
+                p.page = Page::Taskbar as usize;
                 p.sync(true);
             });
             let light_appearance = with_panel(|p| p.capture_window()).flatten().unwrap();
-            save_bmp(&dir.join("03-appearance-light.bmp"), &light_appearance);
+            save_bmp(&dir.join("03-taskbar-light.bmp"), &light_appearance);
             let width_appearance = with_panel(|p| p.content_right - p.content_left).unwrap();
             assert_eq!(
                 width_general, width_appearance,
@@ -5759,10 +6017,10 @@ mod tests {
 
             // 4. Mid-transition frame (General -> Appearance at 70ms) + measure compose speed
             let compose_us = with_panel(|p| {
-                p.page = 0;
+                p.page = Page::General as usize;
                 p.sync(true);
                 let old_img = p.capture_page();
-                p.page = 2;
+                p.page = Page::Taskbar as usize;
                 p.sync(true);
                 let new_img = p.capture_page().unwrap();
                 let bounds = new_img.bounds();
@@ -5823,15 +6081,52 @@ mod tests {
                 }
 
                 // 6. Appearance page with overlay scrollbar revealed & hovered
-                p.page = 2;
+                p.page = Page::Taskbar as usize;
                 p.sync(true);
                 let now = Instant::now();
                 p.scrollbar.opacity = ScalarAnim::settled(1.0, now, SCROLLBAR_FADE_IN);
                 p.scrollbar.expand = ScalarAnim::settled(1.0, now, SCROLLBAR_EXPAND_DURATION);
                 p.scrollbar.hovered = true;
                 if let Some(bmp) = p.capture_window() {
-                    save_bmp(&dir.join("06-appearance-scrollbar-light.bmp"), &bmp);
+                    save_bmp(&dir.join("06-taskbar-scrollbar-light.bmp"), &bmp);
                 }
+            });
+
+            with_panel(|p| {
+                p.page = Page::Popup as usize;
+                p.sync(true);
+                save_bmp(
+                    &dir.join("07-popup-ring-light.bmp"),
+                    &p.capture_window().unwrap(),
+                );
+                if let Some(s) = lock_state().as_mut() {
+                    s.settings_theme = SettingsTheme::Dark;
+                    s.is_dark = true;
+                }
+                p.sync(true);
+                save_bmp(
+                    &dir.join("08-popup-ring-dark.bmp"),
+                    &p.capture_window().unwrap(),
+                );
+                if let Some(s) = lock_state().as_mut() {
+                    s.appearance.bar_style = BarStyle::Battery;
+                    s.popup.all_time_usage = false;
+                }
+                p.finish_transition();
+                p.sync(true);
+                save_bmp(
+                    &dir.join("09-popup-tooltip-dark.bmp"),
+                    &p.capture_window().unwrap(),
+                );
+                p.page = Page::Taskbar as usize;
+                p.sync(true);
+                save_bmp(
+                    &dir.join("10-taskbar-battery-dark.bmp"),
+                    &p.capture_window().unwrap(),
+                );
+                p.page = Page::Tray as usize;
+                p.sync(true);
+                save_bmp(&dir.join("11-tray-dark.bmp"), &p.capture_window().unwrap());
             });
 
             let _ = DestroyWindow(hwnd);

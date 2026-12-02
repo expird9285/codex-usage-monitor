@@ -128,13 +128,15 @@ pub fn spawn() {
         .spawn(|| {
             let path = ledger_path();
             let mut ledger = load(&path);
+            let mut sync = crate::token_sync::Sync::default();
             loop {
                 let changed = scan(&mut ledger);
                 let summary = summarize(&ledger);
-                *SUMMARY.lock().unwrap_or_else(|e| e.into_inner()) = Some(summary);
+                *SUMMARY.lock().unwrap_or_else(|e| e.into_inner()) = Some(summary.clone());
                 if changed {
                     save(&path, &ledger);
                 }
+                sync.update(&summary);
                 std::thread::sleep(SCAN_INTERVAL);
             }
         });

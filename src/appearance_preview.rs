@@ -3,11 +3,61 @@ use super::*;
 
 const USED: [[f64; 3]; 2] = [[26.0, 62.0, 82.0], [11.0, 52.0, 83.0]];
 
-fn sample(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WidgetSample {
     appearance: Appearance,
     system_dark: bool,
-    language: LanguageId,
-) -> WidgetContent<'static> {
+    mode: QuotaDisplayMode,
+    providers: [bool; 3],
+    visible_rows: [bool; 2],
+}
+
+impl WidgetSample {
+    pub(super) fn from_state(s: &AppState) -> Self {
+        Self {
+            appearance: s.appearance,
+            system_dark: s.is_dark,
+            mode: s.quota_display_mode,
+            providers: [s.show_claude_code, s.show_codex, s.show_antigravity],
+            visible_rows: [s.show_session_window, s.show_weekly_window],
+        }
+    }
+
+    pub(super) fn size(self, language: LanguageId) -> (i32, i32) {
+        let [claude, codex, antigravity] = self.providers;
+        let count = active_model_count(claude, codex, antigravity);
+        (
+            total_widget_width_for(count, language, self.appearance),
+            sc(WIDGET_HEIGHT),
+        )
+    }
+
+    pub(super) fn paint(
+        self,
+        dc: HDC,
+        pixels: &mut [u32],
+        (width, height): (i32, i32),
+        language: LanguageId,
+    ) {
+        let content = sample(self, language);
+        paint_content(dc, width, height, &content);
+        if self.appearance.bar_style == BarStyle::Ring {
+            unsafe {
+                let _ = GdiFlush();
+            }
+            composite_rings(pixels, width, height, &content);
+        }
+    }
+}
+
+fn sample(sample: WidgetSample, language: LanguageId) -> WidgetContent<'static> {
+    let WidgetSample {
+        appearance,
+        system_dark,
+        mode,
+        providers,
+        visible_rows,
+    } = sample;
     let strings = language.strings();
     let suffixes = [strings.hour_suffix, strings.day_suffix];
     let today = SYSTEMTIME {
@@ -18,7 +68,7 @@ fn sample(
     };
     let text = std::array::from_fn(|row| {
         std::array::from_fn(|column| {
-            let remaining = 100.0 - USED[row][column];
+            let percent = mode.percentage(USED[row][column]);
             let time = column + 1;
             let reset = if appearance.reset_time_display == ResetTimeDisplay::Clock {
                 let reset = SYSTEMTIME {
@@ -35,16 +85,16 @@ fn sample(
             } else {
                 format!("{time}{}", suffixes[row])
             };
-            format!("{remaining:.0}% {reset}").into()
+            format!("{percent:.0}% {reset}").into()
         })
     });
     WidgetContent {
         system_dark,
         appearance,
         language,
-        mode: QuotaDisplayMode::Remaining,
-        providers: [true; 3],
-        visible_rows: [true; 2],
+        mode,
+        providers,
+        visible_rows,
         used: USED,
         text,
         ring_split: [0.0; 3],
@@ -52,20 +102,192 @@ fn sample(
     }
 }
 
-pub(super) fn paint_sample(
-    dc: HDC,
-    width: i32,
-    height: i32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PopupSample {
     appearance: Appearance,
     system_dark: bool,
-    language: LanguageId,
-) {
-    paint_content(
-        dc,
-        width,
-        height,
-        &sample(appearance, system_dark, language),
-    );
+    provider: usize,
+    visible_rows: [bool; 2],
+    popup: PopupSettings,
+}
+
+impl PopupSample {
+    pub(super) fn from_state(s: &AppState) -> Self {
+        Self {
+            appearance: s.appearance,
+            system_dark: s.is_dark,
+            provider: if s.show_codex {
+                1
+            } else if s.show_claude_code {
+                0
+            } else {
+                2
+            },
+            visible_rows: [s.show_session_window, s.show_weekly_window],
+            popup: s.popup,
+        }
+    }
+
+    pub(super) fn provider_name(self) -> &'static str {
+        ["Claude Code", "Codex", "Antigravity"][self.provider]
+    }
+
+    pub(super) fn card(self, language: LanguageId, scale: f64) -> crate::ring_card::CardContent {
+        use crate::ring_card::{CardContent, CardRow, CardStat};
+        let lang = language.tip_lang();
+        let provider = WIDGET_PROVIDERS[self.provider];
+        let dark = self.appearance.is_dark(self.system_dark);
+        let rows = self
+            .visible_rows
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, show)| show)
+            .map(|(index, _)| {
+                let used = USED[index][self.provider];
+                let percent = (100.0 - used).round() as i64;
+                CardRow {
+                    label: quota_period_label(lang, index == 1).into(),
+                    value: remaining_quota_label(lang, percent),
+                    remaining: Some((100.0 - used) / 100.0),
+                    fill: self.appearance.bar_color(provider, used, dark),
+                    detail: if index == 0 {
+                        lang.pick(
+                            "3 小时后重置 · 20:04",
+                            "3시간 후 초기화 · 20:04",
+                            "Resets in 3h · 20:04",
+                        )
+                    } else {
+                        lang.pick(
+                            "4 天后重置 · 11/28 20:04",
+                            "4일 후 초기화 · 11/28 20:04",
+                            "Resets in 4d · 11/28 20:04",
+                        )
+                    }
+                    .into(),
+                    emphasized: index == 0,
+                }
+            })
+            .collect();
+        let extras = self
+            .ticket(language)
+            .map(|(value, detail)| CardStat {
+                label: reset_ticket_label(lang).into(),
+                value,
+                detail: Some(detail),
+            })
+            .into_iter()
+            .collect();
+        let mut stats = Vec::new();
+        if self.popup.all_time_usage {
+            stats.push(CardStat {
+                label: if self.provider == 0 {
+                    lang.pick("普通 token", "일반 토큰", "Regular tokens")
+                } else {
+                    lang.pick("token", "토큰", "Tokens")
+                }
+                .into(),
+                value: "12.4M".into(),
+                detail: Some(
+                    lang.pick(
+                        "输入 8.2M · 输出 4.2M",
+                        "입력 8.2M · 출력 4.2M",
+                        "Input 8.2M · Output 4.2M",
+                    )
+                    .into(),
+                ),
+            });
+            if self.provider == 0 {
+                stats.push(CardStat {
+                    label: lang.pick("缓存 token", "캐시 토큰", "Cache tokens").into(),
+                    value: "42M".into(),
+                    detail: Some(
+                        lang.pick(
+                            "读取 40M · 写入 2M",
+                            "읽기 40M · 쓰기 2M",
+                            "Read 40M · Write 2M",
+                        )
+                        .into(),
+                    ),
+                });
+            }
+            stats.push(CardStat {
+                label: lang
+                    .pick("按 API 价格估算", "API 환산 비용", "At API prices")
+                    .into(),
+                value: "≈ $18.40".into(),
+                detail: None,
+            });
+        }
+        CardContent {
+            provider,
+            title: self.provider_name().into(),
+            rows,
+            extras,
+            stats_title: self.popup.all_time_usage.then(|| {
+                lang.pick("累计用量", "누적 사용량", "All-time usage")
+                    .into()
+            }),
+            stats,
+            warning: None,
+            hint: (!self.appearance.hide_provider_logos).then(|| {
+                language
+                    .strings()
+                    .open_app
+                    .replace("{app}", ["Claude", "Codex", "Antigravity"][self.provider])
+            }),
+            dark,
+            language,
+            scale,
+        }
+    }
+
+    fn ticket(self, language: LanguageId) -> Option<(String, String)> {
+        let lang = language.tip_lang();
+        let (value, detail) = match self.provider {
+            0 => (
+                lang.pick("剩余 1 次", "1회 남음", "1 left"),
+                lang.pick("现在可用", "지금 사용 가능", "usable now"),
+            ),
+            1 => (
+                lang.pick("2 张", "2개", "2 saved"),
+                lang.pick("现在可用 1 张", "지금 사용 가능 1개", "1 usable now"),
+            ),
+            _ => return None,
+        };
+        self.popup
+            .reset_tickets
+            .then(|| (value.into(), detail.into()))
+    }
+
+    pub(super) fn tooltip(self, language: LanguageId) -> String {
+        let lang = language.tip_lang();
+        let mut lines = vec![
+            lang.pick("上次刷新 · 16:42\n下次刷新 · 16:57\n5 小时额度重置 · 2026-11-22 20:04\n周额度重置 · 2026-11-28 20:04",
+                      "마지막 새로 고침 · 16:42\n다음 새로 고침 · 16:57\n5시간 한도 초기화 · 2026-11-22 20:04\n주간 한도 초기화 · 2026-11-28 20:04",
+                      "Last refresh · 16:42\nNext refresh · 16:57\n5-hour reset · 2026-11-22 20:04\nWeekly reset · 2026-11-28 20:04").into(),
+        ];
+        if let Some((value, detail)) = self.ticket(language) {
+            lines.push(format!("{} · {value} ({detail})", reset_ticket_label(lang)));
+        }
+        if self.popup.all_time_usage {
+            lines.push(
+                match self.provider {
+                    0 => lang.pick(
+                        "累计 · 普通 12.4M · 缓存 42M · ≈ $18.40",
+                        "누적 · 일반 12.4M · 캐시 42M · ≈ $18.40",
+                        "All-time · 12.4M regular · 42M cache · ≈ $18.40",
+                    ),
+                    _ => lang.pick(
+                        "累计 · 12.4M token · ≈ $18.40",
+                        "누적 · 12.4M 토큰 · ≈ $18.40",
+                        "All-time · 12.4M tokens · ≈ $18.40",
+                    ),
+                }
+                .into(),
+            );
+        }
+        lines.join("\n")
+    }
 }
 
 #[cfg(test)]
@@ -189,7 +411,16 @@ mod tests {
             let mut bits = std::ptr::null_mut();
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
             let old = SelectObject(dc, bitmap);
-            let content = sample(appearance, dark, language);
+            let content = sample(
+                WidgetSample {
+                    appearance,
+                    system_dark: dark,
+                    mode: QuotaDisplayMode::Remaining,
+                    providers: [true; 3],
+                    visible_rows: [true; 2],
+                },
+                language,
+            );
             paint_content(dc, width, height, &content);
             let _ = GdiFlush();
             let pixels =

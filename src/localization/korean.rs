@@ -106,7 +106,6 @@ pub(super) const STRINGS: Strings = Strings {
     text_12_px: "12 px",
     text_14_px: "14 px",
     text_16_px: "16 px",
-    bar_style: "막대 스타일",
     bar_continuous: "연속형 둥근 모서리",
     bar_segmented: "분할형",
     bar_thickness: "막대 두께",

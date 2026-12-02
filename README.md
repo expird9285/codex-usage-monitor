@@ -27,9 +27,9 @@ Built in Rust with native Win32 APIs (~1.2 MB single executable, no Electron or 
 | --- | --- | --- | --- | --- |
 | **Codex** | On | Codex CLI or Codex app signed in | `$CODEX_HOME/auth.json` or `~/.codex/auth.json` | 5-hour (`5h`) and weekly (`7d`) limits from the locally authenticated Codex account. |
 | **Claude Code** | Off | Claude Code CLI signed in (Windows or WSL) | `~/.claude/.credentials.json`, `$CLAUDE_CONFIG_DIR`, or installed WSL distro | Supports Pro, Max, Teams, Enterprise, and Console accounts (not the free Claude.ai plan, per Anthropic docs as of March 19, 2026). **Signing in to Claude Desktop alone does not provide Claude Code credentials.** |
-| **Google Antigravity** | Off | Google Antigravity signed in | Antigravity CLI `/usage` (falls back to Windows Credential Manager `gemini:antigravity`) | Shows 5-hour and weekly **Gemini Models** quotas by default; choose another reported group under **Settings → Usage → Antigravity quota group**. |
+| **Google Antigravity** | Off | Google Antigravity signed in | Antigravity CLI `/usage` (falls back to Windows Credential Manager `gemini:antigravity`) | Shows 5-hour and weekly **Gemini Models** quotas by default; choose another reported group under **Settings → Services → Antigravity quota group**. |
 
-Unreported windows display `--` and an empty bar rather than a false `100%`. Missing or expired credentials show `!` on the taskbar and a sign-in warning inside **Settings → Usage**.
+Unreported windows display `--` and an empty bar rather than a false `100%`. Missing or expired credentials show `!` on the taskbar and a sign-in warning inside **Settings → Services**.
 
 ---
 
@@ -53,7 +53,7 @@ Download `codex-usage.exe` from the same [release page](https://github.com/upstr
 
 1. Launch **Codex Usage** (automatically started after `install.ps1`, or via the Start Menu / Desktop shortcut).
 2. Right-click the taskbar widget or the single system tray icon and choose **Settings…**.
-3. Open **Settings → Usage** and enable **Codex**, **Claude Code**, and/or **Antigravity**. Every change takes effect and saves immediately.
+3. Open **Settings → Services** and enable **Codex**, **Claude Code**, and/or **Antigravity**. Every change takes effect and saves immediately.
 4. Open **Settings → General** to switch the settings theme (**Follow system**, **Light**, **Dark**), UI language (12 languages), or **Start with Windows**.
 
 ### Upgrade & Uninstall
@@ -74,10 +74,10 @@ Normal uninstall preserves `%APPDATA%\CodexUsage\settings.json`. Append `-Remove
 Each enabled service gets its own column with independent status and retry handling.
 
 - **Quota rows (`5h` / `7d`):** Represent the 5-hour session window and weekly window.
-- **Remaining vs. Used:** Under **Settings → Usage → Quota value**, choose **Remaining** (default for new installs) or **Used**. Percentages, bars, and tray tooltips update together across all services and languages.
+- **Remaining vs. Used:** Under **Settings → Taskbar → Quota value**, choose **Remaining** (default for new installs) or **Used**. This applies to the widget’s bar styles. The ring and tray summary show remaining quota.
 - **Reset time formats (consistent across all languages):**
 
-| Mode (**Settings → Appearance → Reset time display**) | 5-hour (same day) | 5-hour (next day) | Weekly |
+| Mode (**Settings → Taskbar → Reset time display**) | 5-hour (same day) | 5-hour (next day) | Weekly |
 | --- | --- | --- | --- |
 | **Countdown** *(default)* | `4h` / `45m` / `30s` | `4h` | `6d` |
 | **Reset time** | `20:04` | `11/23 00:30` | `11/28` |
@@ -97,27 +97,29 @@ Each enabled service gets its own column with independent status and retry handl
   - **Double-click** the quota area to refresh immediately.
   - **Left-click** the tray icon to show or hide the taskbar widget; hover over it for a compact summary of all enabled services.
   - **Right-click** the widget or tray icon for the 4-item quick menu (**Refresh**, **Settings…**, **Show taskbar widget**, **Exit**).
-  - Use **Settings → General → Pin to the left edge of the taskbar** and **Display** to control docking and multi-monitor persistence (temporarily falls back to the primary taskbar when a display disconnects, and restores automatically on reconnect).
+  - Use **Settings → Taskbar → Pin to the left edge of the taskbar** and **Display** to control docking and multi-monitor persistence (temporarily falls back to the primary taskbar when a display disconnects, and restores automatically on reconnect).
 
 ---
 
 ## Customizing Appearance & Reducing Taskbar Width
 
-Open **Settings → Appearance** to tune the widget with a live preview at the top:
+Open **Settings → Taskbar** to tune the widget with a live preview at the top:
 
 - **Bar style:** Continuous rounded, Segmented, Dots, or **Battery** (with **Percentage position** set to **Outside battery** or **Inside battery**).
 - **Bar thickness & text size:** Thin / Medium / Thick bars and `12 px` / `14 px` / `16 px` text (automatically steps down if the taskbar height is tight).
 - **Background & colors:** Follow system, High contrast dark, or High contrast light backdrop; **Brand colors**, **By remaining quota** (green / amber / red), or **Single color** (5 curated swatches).
 - **Quick looks:** One-click **Translucent dark** (high-contrast dark, thin continuous bars, `14 px` text) or **Restore defaults**.
 
+**Settings → Pop-up** controls whether reset tickets and all-time token totals with estimated API costs appear in the ring card and bar tooltips. Click a ring’s service logo to pin its card. **Settings → Notification area** switches the tray icon between the usage ring and the app icon.
+
 ### Making a 3-Service Widget Narrower
 
 When monitoring Codex, Claude Code, and Antigravity at the same time, combine these settings to save taskbar space:
 
-1. Under **Settings → Appearance**, set **Bar style** to **Battery** and **Percentage position** to **Inside battery**.
+1. Under **Settings → Taskbar**, set **Widget style** to **Battery** and **Percentage position** to **Inside battery**.
 2. Turn off **Show quota period labels** (`5h` / `7d`) and/or **Show provider logos**.
 3. Keep **Reset time display** on **Countdown** (narrower than cross-day clock timestamps).
-4. Under **Settings → Usage**, optionally show only the 5-hour row or only the weekly row (at least one row always stays visible).
+4. Under **Settings → Taskbar**, optionally show only the 5-hour row or only the weekly row (at least one row always stays visible).
 
 ![Compact three-service taskbar widget using battery bars with percentages inside each battery and hidden period labels](.github/taskbar-compact-battery.png)
 
@@ -132,7 +134,7 @@ See the [Appearance customization guide](docs/appearance-customization.md) for a
 ## Refresh, Alerts & Startup
 
 - **Independent polling & backoff:** Each service maintains its own schedule, error state, and exponential retry backoff. A slow or failing provider never blocks or overwrites another.
-- **Update frequency:** Choose `1 min`, `5 min`, `15 min` (default), or `1 hour` under **Settings → Usage**. **Refresh faster when quota is low** (every minute when remaining is 20% or less) is on by default (exhausted `0%` windows stay on the normal schedule until reset).
+- **Update frequency:** Choose `1 min`, `5 min`, `15 min` (default), or `1 hour` under **Settings → Services**. **Refresh faster when quota is low** (every minute when remaining is 20% or less) is on by default (exhausted `0%` windows stay on the normal schedule until reset).
 - **Smart recovery:** Honors `429 Retry-After` headers, pauses auth retries when credentials are missing/expired until the credential file changes or you manually refresh, checks again shortly after a reset boundary, and refreshes automatically after sleep wake or network recovery.
 - **Alerts (Settings → Alerts):**
   - **Low-quota alert:** Off by default; choose `10%`, `20%`, or `30%` remaining. Deduplicated once per service and reset window, even across app restarts.
@@ -182,19 +184,19 @@ Settings are stored in `%APPDATA%\CodexUsage\settings.json`. To write a diagnost
 
 ### Can the Windows taskbar show Codex, Claude Code, and Google Antigravity quotas at the same time?
 
-Yes. Open **Settings → Usage** and enable any combination of **Codex**, **Claude Code**, and **Antigravity**. Each service displays in its own column with independent polling, error handling, and color coding.
+Yes. Open **Settings → Services** and enable any combination of **Codex**, **Claude Code**, and **Antigravity**. Each service displays in its own column with independent polling, error handling, and color coding.
 
 ### If I am only signed in to Claude Desktop, can Codex Usage read my Claude Code quota?
 
-No. Claude Desktop and Claude Code CLI use separate local sessions, and Codex Usage does not read Claude Desktop authentication data. Install and sign in to **Claude Code CLI** (on Windows or inside WSL), then enable **Claude Code** in **Settings → Usage**.
+No. Claude Desktop and Claude Code CLI use separate local sessions, and Codex Usage does not read Claude Desktop authentication data. Install and sign in to **Claude Code CLI** (on Windows or inside WSL), then enable **Claude Code** in **Settings → Services**.
 
 ### How do I see the exact local reset time for 5-hour and weekly quotas?
 
-Hover over a service column on the taskbar to see the full local date and time (`YYYY-MM-DD HH:MM`) for both the 5-hour and weekly windows. To show clock times directly on the taskbar instead of countdowns (`4h`, `6d`), set **Settings → Appearance → Reset time display** to **Reset time** (`20:04`, `11/23 00:30`, `11/28`).
+Hover over a service column on the taskbar to see the full local date and time (`YYYY-MM-DD HH:MM`) for both the 5-hour and weekly windows. To show clock times directly on the taskbar instead of countdowns (`4h`, `6d`), set **Settings → Taskbar → Reset time display** to **Reset time** (`20:04`, `11/23 00:30`, `11/28`).
 
 ### How can I make the taskbar widget narrower when all three services are enabled?
 
-Set **Settings → Appearance → Bar style** to **Battery** and **Percentage position** to **Inside battery**, then turn off **Show quota period labels** (and optionally **Show provider logos**). Keeping **Reset time display** on **Countdown** or hiding one of the two quota rows under **Settings → Usage** reduces width even further.
+Set **Settings → Taskbar → Bar style** to **Battery** and **Percentage position** to **Inside battery**, then turn off **Show quota period labels** (and optionally **Show provider logos**). Keeping **Reset time display** on **Countdown** or hiding one of the two quota rows under **Settings → Taskbar** reduces width even further.
 
 ### Why didn't Codex Usage launch after signing in even though Start with Windows was enabled?
 

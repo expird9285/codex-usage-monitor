@@ -23,6 +23,7 @@ mod ring_icon;
 mod settings_store;
 mod theme;
 mod token_ledger;
+mod token_sync;
 mod tray_icon;
 mod updater;
 mod window;
