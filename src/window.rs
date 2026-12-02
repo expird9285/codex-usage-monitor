@@ -206,6 +206,9 @@ const IDM_RESET_COUNTDOWN: u16 = 128;
 const IDM_RESET_CLOCK: u16 = 129;
 const IDM_WINDOWS_STARTUP_SETTINGS: u16 = 130;
 const IDM_BAR_RING: u16 = 131;
+const IDM_RING_SMALL: u16 = 132;
+const IDM_RING_MEDIUM: u16 = 133;
+const IDM_RING_LARGE: u16 = 134;
 
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
@@ -447,6 +450,26 @@ enum BarThickness {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+enum RingSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl RingSize {
+    /// Ring diameter in unscaled pixels.
+    fn diameter(self) -> i32 {
+        match self {
+            Self::Small => 26,
+            Self::Medium => 32,
+            Self::Large => 38,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum FontSize {
     #[default]
     #[serde(rename = "12", alias = "standard")]
@@ -519,6 +542,7 @@ struct Appearance {
     palette: Palette,
     bar_style: BarStyle,
     bar_thickness: BarThickness,
+    ring_size: RingSize,
     font_size: FontSize,
     color_mode: ColorMode,
     single_color: SingleColor,
@@ -565,6 +589,27 @@ impl Appearance {
             BarThickness::Thick => 10,
         })
         .min((row_height - sc(2)).max(1))
+    }
+
+    /// Widget-ring stroke and colours, following the same thickness and colour
+    /// mode settings as the bar styles. `used` is [5-hour, weekly].
+    fn ring_style(
+        self,
+        provider: Provider,
+        used: [f64; 2],
+        dark: bool,
+    ) -> crate::ring_icon::RingStyle {
+        crate::ring_icon::RingStyle {
+            fill: used.map(|used| {
+                let c = self.bar_color(provider, used, dark);
+                (c.r, c.g, c.b)
+            }),
+            half_width: match self.bar_thickness {
+                BarThickness::Thin => crate::ring_icon::RING_HALF_WIDTH_THIN,
+                BarThickness::Medium => crate::ring_icon::RING_HALF_WIDTH_MEDIUM,
+                BarThickness::Thick => crate::ring_icon::RING_HALF_WIDTH_THICK,
+            },
+        }
     }
 
     fn bar_color(self, provider: Provider, used: f64, dark: bool) -> Color {
@@ -2050,23 +2095,22 @@ const MODEL_RIGHT_MARGIN: i32 = 9;
 const RIGHT_MARGIN: i32 = 4;
 const WIDGET_HEIGHT: i32 = 46;
 
-const RING_DIAMETER: i32 = 32;
 const RING_LEFT_MARGIN: i32 = 8;
 const RING_GAP: i32 = 8;
 
-fn ring_widget_width(active_models: i32) -> i32 {
+fn ring_widget_width(active_models: i32, ring_size: RingSize) -> i32 {
     let n = active_models.max(1);
     sc(LEFT_DIVIDER_W)
         + sc(RING_LEFT_MARGIN)
-        + sc(RING_DIAMETER) * n
+        + sc(ring_size.diameter()) * n
         + sc(RING_GAP) * (n - 1)
         + sc(RIGHT_MARGIN)
 }
 
 /// Client-area rectangles of the visible provider rings, in provider order
 /// (Claude Code, Codex, Antigravity).
-fn ring_slots(providers: [bool; 3], height: i32) -> Vec<(usize, RECT)> {
-    let d = sc(RING_DIAMETER).min(height - sc(4)).max(sc(16));
+fn ring_slots(providers: [bool; 3], height: i32, ring_size: RingSize) -> Vec<(usize, RECT)> {
+    let d = sc(ring_size.diameter()).min(height - sc(4)).max(sc(16));
     let top = (height - d) / 2;
     let mut left = sc(LEFT_DIVIDER_W) + sc(RING_LEFT_MARGIN);
     let mut slots = Vec::new();
@@ -2096,7 +2140,7 @@ fn ring_fraction(used: f64, text: &str) -> Option<f64> {
 /// Composite the anti-aliased rings onto premultiplied ARGB widget pixels.
 fn composite_rings(pixels: &mut [u32], width: i32, height: i32, content: &WidgetContent<'_>) {
     let dark = content.appearance.is_dark(content.system_dark);
-    for (index, rect) in ring_slots(content.providers, height) {
+    for (index, rect) in ring_slots(content.providers, height, content.appearance.ring_size) {
         let d = rect.right - rect.left;
         let values = tray_icon::RingValues {
             session: content.visible_rows[0]
@@ -2106,9 +2150,18 @@ fn composite_rings(pixels: &mut [u32], width: i32, height: i32, content: &Widget
                 .then(|| ring_fraction(content.used[1][index], &content.text[1][index]))
                 .flatten(),
         };
-        let ease = |t: f64| t * t * (3.0 - 2.0 * t);
-        let grow = content.ring_grow[index].map(ease);
-        let ring = crate::ring_icon::render_ring_bgra(d as u32, values, dark, grow);
+        let style = content.appearance.ring_style(
+            WIDGET_PROVIDERS[index],
+            [content.used[0][index], content.used[1][index]],
+            dark,
+        );
+        let ring = crate::ring_icon::render_ring_bgra(
+            d as u32,
+            values,
+            dark,
+            style,
+            content.ring_split[index],
+        );
         for y in 0..d {
             for x in 0..d {
                 let (px, py) = (rect.left + x, rect.top + y);
@@ -2140,37 +2193,178 @@ fn composite_rings(pixels: &mut [u32], width: i32, height: i32, content: &Widget
 
 const TIMER_RING_ANIM: usize = 8;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+/// Linear duration of the logo hover grow.
 const RING_ANIM_MS: f64 = 140.0;
+/// Hover spring for the ring halves: damping ratio and natural period.
+/// 0.718 overshoots by about 3% and settles in roughly a quarter second.
+const RING_SPRING_DAMPING: f64 = 0.718;
+const RING_SPRING_PERIOD_MS: f64 = 238.0;
+
+/// Part of a provider ring under the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingTarget {
+    /// Provider index and half (0 = upper/5-hour, 1 = lower/weekly).
+    Half(usize, usize),
+    /// The provider logo in the middle of the ring (a shortcut to its app).
+    Icon(usize),
+}
 
 struct RingHover {
-    target: Option<(usize, usize)>,
-    grow: [[f64; 2]; 3],
+    target: Option<RingTarget>,
+    /// Per ring: 0 = equal halves, 1 = upper half unfolded, -1 = lower half
+    /// unfolded (springs briefly past ±1).
+    split: [f64; 3],
+    /// Spring velocity of `split`, in units per millisecond.
+    split_velocity: [f64; 3],
+    icon_grow: [f64; 3],
+    /// Logo the left button went down on; a release over the same logo opens its app.
+    pressed_icon: Option<usize>,
+    /// Provider whose hover card is showing (kept while it fades out).
+    card_index: Option<usize>,
+    /// Card appearance spring: 0 hidden, 1 shown (overshoots slightly).
+    card_t: f64,
+    card_v: f64,
+    /// Card centre x in screen pixels; springs between rings.
+    card_x: f64,
+    card_xv: f64,
     last: Option<Instant>,
     tracking: bool,
 }
 
 static RING_HOVER: Mutex<RingHover> = Mutex::new(RingHover {
     target: None,
-    grow: [[0.0; 2]; 3],
+    split: [0.0; 3],
+    split_velocity: [0.0; 3],
+    icon_grow: [0.0; 3],
+    pressed_icon: None,
+    card_index: None,
+    card_t: 0.0,
+    card_v: 0.0,
+    card_x: 0.0,
+    card_xv: 0.0,
     last: None,
     tracking: false,
 });
 
-fn ring_hover_grow() -> [[f64; 2]; 3] {
-    RING_HOVER.lock().unwrap_or_else(|e| e.into_inner()).grow
+fn ring_hover() -> std::sync::MutexGuard<'static, RingHover> {
+    RING_HOVER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Which ring half (provider index, 0 = upper/5-hour, 1 = lower/weekly) is
-/// under the client point.
-fn ring_hit(providers: [bool; 3], height: i32, x: i32, y: i32) -> Option<(usize, usize)> {
+fn ring_hover_split() -> [f64; 3] {
+    ring_hover().split
+}
+
+fn ring_icon_grow() -> [f64; 3] {
+    ring_hover().icon_grow
+}
+
+/// Logo edge length inside a ring of diameter `d`.
+fn ring_logo_size(d: i32) -> i32 {
+    (d * 7 / 16).max(sc(10))
+}
+
+/// Which part of which ring is under the client point.
+fn ring_hit(
+    providers: [bool; 3],
+    height: i32,
+    ring_size: RingSize,
+    x: i32,
+    y: i32,
+) -> Option<RingTarget> {
     let pad = sc(RING_GAP) / 2;
-    ring_slots(providers, height).into_iter().find_map(|(index, rect)| {
-        (x >= rect.left - pad && x < rect.right + pad && y >= 0 && y < height)
-            .then(|| (index, usize::from(y >= (rect.top + rect.bottom) / 2)))
-    })
+    ring_slots(providers, height, ring_size)
+        .into_iter()
+        .find_map(|(index, rect)| {
+            if x < rect.left - pad || x >= rect.right + pad || y < 0 || y >= height {
+                return None;
+            }
+            let d = rect.right - rect.left;
+            let (dx, dy) = (
+                x - (rect.left + rect.right) / 2,
+                y - (rect.top + rect.bottom) / 2,
+            );
+            // Slightly larger than the logo so it is easy to hit.
+            let radius = ring_logo_size(d) * 3 / 5;
+            Some(if dx * dx + dy * dy <= radius * radius {
+                RingTarget::Icon(index)
+            } else {
+                RingTarget::Half(index, usize::from(y >= (rect.top + rect.bottom) / 2))
+            })
+        })
 }
 
-fn set_ring_hover(hwnd: HWND, target: Option<(usize, usize)>) {
+/// Ring target under a client point of the widget, if the ring style is shown.
+fn ring_target_at(hwnd: HWND, x: i32, y: i32) -> Option<RingTarget> {
+    let state = lock_state();
+    let s = state.as_ref()?;
+    if s.dragging || s.appearance.bar_style != BarStyle::Ring {
+        return None;
+    }
+    let height = unsafe {
+        let mut rect = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rect);
+        rect.bottom
+    };
+    ring_hit(
+        [s.show_claude_code, s.show_codex, s.show_antigravity],
+        height,
+        s.appearance.ring_size,
+        x,
+        y,
+    )
+}
+
+fn ring_target_from_lparam(hwnd: HWND, lparam: LPARAM) -> Option<RingTarget> {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    ring_target_at(hwnd, x, y)
+}
+
+fn cursor_is_on_ring_icon(hwnd: HWND) -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return false;
+        }
+        matches!(ring_target_at(hwnd, pt.x, pt.y), Some(RingTarget::Icon(_)))
+    }
+}
+
+/// Open the desktop app that belongs to a provider ring (Claude, Codex, Antigravity).
+fn launch_provider_app(hwnd: HWND, index: usize) {
+    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    let installed_package = |family: &str| {
+        local
+            .as_ref()
+            .is_some_and(|dir| dir.join("Packages").join(family).is_dir())
+    };
+    let existing_exe = |relative: &str| {
+        local
+            .as_ref()
+            .map(|dir| dir.join(relative))
+            .filter(|path| path.is_file())
+            .map(|path| path.to_string_lossy().into_owned())
+    };
+    let target = match index {
+        0 => existing_exe(r"AnthropicClaude\claude.exe").or_else(|| {
+            installed_package("Claude_pzs8sxrjxfjjc")
+                .then(|| r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude".to_string())
+        }),
+        1 => installed_package("OpenAI.Codex_2p2nqsd0c76g0")
+            .then(|| r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App".to_string()),
+        _ => existing_exe(r"Programs\antigravity\Antigravity.exe"),
+    };
+    let Some(target) = target else {
+        diagnose::log(format!("no installed app found for provider ring {index}"));
+        return;
+    };
+    let target = windows::core::HSTRING::from(target.as_str());
+    unsafe {
+        let _ = ShellExecuteW(hwnd, w!("open"), &target, None, None, SW_SHOWNORMAL);
+    }
+}
+
+fn set_ring_hover(hwnd: HWND, target: Option<RingTarget>) {
     {
         let mut hover = RING_HOVER.lock().unwrap_or_else(|e| e.into_inner());
         if hover.target == target {
@@ -2185,27 +2379,7 @@ fn set_ring_hover(hwnd: HWND, target: Option<(usize, usize)>) {
 }
 
 fn update_ring_hover_from_mouse(hwnd: HWND, lparam: LPARAM) {
-    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-    let target = {
-        let state = lock_state();
-        let Some(s) = state.as_ref() else { return };
-        if s.dragging || s.appearance.bar_style != BarStyle::Ring {
-            None
-        } else {
-            let height = unsafe {
-                let mut rect = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rect);
-                rect.bottom
-            };
-            ring_hit(
-                [s.show_claude_code, s.show_codex, s.show_antigravity],
-                height,
-                x,
-                y,
-            )
-        }
-    };
+    let target = ring_target_from_lparam(hwnd, lparam);
     let start_tracking = {
         let mut hover = RING_HOVER.lock().unwrap_or_else(|e| e.into_inner());
         !std::mem::replace(&mut hover.tracking, true)
@@ -2228,31 +2402,95 @@ fn update_ring_hover_from_mouse(hwnd: HWND, lparam: LPARAM) {
 }
 
 fn ring_mouse_left(hwnd: HWND) {
-    RING_HOVER.lock().unwrap_or_else(|e| e.into_inner()).tracking = false;
+    {
+        let mut hover = ring_hover();
+        hover.tracking = false;
+        hover.pressed_icon = None;
+    }
     set_ring_hover(hwnd, None);
 }
 
+/// Advance a damped spring by `dt_ms`, in 2 ms sub-steps so a late timer tick
+/// stays stable. Returns the new position and velocity (units per ms).
+fn step_ring_spring(mut x: f64, mut v: f64, goal: f64, dt_ms: f64) -> (f64, f64) {
+    let omega = 2.0 * std::f64::consts::PI / RING_SPRING_PERIOD_MS;
+    let mut left = dt_ms;
+    while left > 0.0 {
+        let h = left.min(2.0);
+        v += (omega * omega * (goal - x) - 2.0 * RING_SPRING_DAMPING * omega * v) * h;
+        x += v * h;
+        left -= h;
+    }
+    (x, v)
+}
+
 fn step_ring_animation(hwnd: HWND) {
+    // The anchor takes the state lock, so look it up before locking the hover.
+    let hovered_index = match ring_hover().target {
+        Some(RingTarget::Half(index, _) | RingTarget::Icon(index)) => Some(index),
+        None => None,
+    };
+    let anchor = hovered_index.and_then(|index| Some((index, ring_card_anchor(index)?.0)));
     let settled = {
         let mut hover = RING_HOVER.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let dt = hover
-            .last
-            .map_or(0.0, |last| now.duration_since(last).as_secs_f64() * 1000.0);
+        // Clamp long gaps (a busy UI thread) so the spring never jumps.
+        let dt = hover.last.map_or(0.0, |last| {
+            (now.duration_since(last).as_secs_f64() * 1000.0).min(40.0)
+        });
         hover.last = Some(now);
-        let step = dt / RING_ANIM_MS;
         let target = hover.target;
+        let hover = &mut *hover;
         let mut settled = true;
-        for (index, halves) in hover.grow.iter_mut().enumerate() {
-            for (half, grow) in halves.iter_mut().enumerate() {
-                let goal = if target == Some((index, half)) { 1.0 } else { 0.0 };
-                *grow = if *grow < goal {
-                    (*grow + step).min(goal)
-                } else {
-                    (*grow - step).max(goal)
-                };
-                settled &= *grow == goal;
+
+        for index in 0..3 {
+            let goal = match target {
+                Some(RingTarget::Half(i, 0)) if i == index => 1.0,
+                Some(RingTarget::Half(i, _)) if i == index => -1.0,
+                _ => 0.0,
+            };
+            let (x, v) = step_ring_spring(hover.split[index], hover.split_velocity[index], goal, dt);
+            let done = (goal - x).abs() < 0.0015 && v.abs() < 0.00005;
+            hover.split[index] = if done { goal } else { x };
+            hover.split_velocity[index] = if done { 0.0 } else { v };
+            settled &= done;
+        }
+
+        let step = dt / RING_ANIM_MS;
+        for (index, grow) in hover.icon_grow.iter_mut().enumerate() {
+            let goal = if target == Some(RingTarget::Icon(index)) { 1.0 } else { 0.0 };
+            *grow = if *grow < goal {
+                (*grow + step).min(goal)
+            } else {
+                (*grow - step).max(goal)
+            };
+            settled &= *grow == goal;
+        }
+
+        // Hover card: rises in with the ring spring and slides between rings.
+        if let Some((index, center_x)) = anchor {
+            // Appearing from nothing: start in place instead of sliding in.
+            if hover.card_index.is_none() || hover.card_t < 0.05 {
+                hover.card_x = center_x;
+                hover.card_xv = 0.0;
             }
+            hover.card_index = Some(index);
+        }
+        let shown_goal = if anchor.is_some() { 1.0 } else { 0.0 };
+        let (t, v) = step_ring_spring(hover.card_t, hover.card_v, shown_goal, dt);
+        let t_done = (shown_goal - t).abs() < 0.0015 && v.abs() < 0.00005;
+        hover.card_t = if t_done { shown_goal } else { t };
+        hover.card_v = if t_done { 0.0 } else { v };
+        settled &= t_done;
+        if let Some((_, center_x)) = anchor {
+            let (x, v) = step_ring_spring(hover.card_x, hover.card_xv, center_x, dt);
+            let x_done = (center_x - x).abs() < 0.5 && v.abs() < 0.01;
+            hover.card_x = if x_done { center_x } else { x };
+            hover.card_xv = if x_done { 0.0 } else { v };
+            settled &= x_done;
+        }
+        if anchor.is_none() && hover.card_t <= 0.0 {
+            hover.card_index = None;
         }
         settled
     };
@@ -2454,7 +2692,7 @@ fn widget_width_from_columns(
     (label_width, text_width): (i32, i32),
 ) -> i32 {
     if appearance.bar_style == BarStyle::Ring {
-        return ring_widget_width(active_models);
+        return ring_widget_width(active_models, appearance.ring_size);
     }
     let bar_segments = row_bar_segment_count(active_models);
     let model_width = model_usage_width(bar_segments, text_width, appearance);
@@ -2830,6 +3068,7 @@ pub fn run() {
         // the taskbar, our embedded child window stops receiving all messages
         // (WM_TIMER included), so a timer would never fire again.
         spawn_taskbar_watchdog();
+        crate::token_ledger::spawn();
 
         // Initial poll
         let send_hwnd = SendHwnd::from_hwnd(hwnd);
@@ -2915,65 +3154,288 @@ fn mcp_snapshot() -> mcp_server::Snapshot {
     Some([0, 1].map(|id| mcp_server::ProviderRecord::from_service(&s.monitor.services[id])))
 }
 
-fn ring_tooltip_regions(s: &AppState) -> Vec<(RECT, String)> {
-    let lang = s.language.tip_lang();
-    let height = unsafe {
-        let mut rect = RECT::default();
-        if GetClientRect(s.hwnd.to_hwnd(), &mut rect).is_ok() && rect.bottom > 0 {
-            rect.bottom
-        } else {
-            sc(WIDGET_HEIGHT)
-        }
+/// "3시간 후 초기화 · 14:30" for a quota window's reset, or why there is none.
+fn ring_card_reset_line(
+    lang: TipLang,
+    strings: Strings,
+    section: Option<&crate::models::UsageSection>,
+    now: SystemTime,
+) -> String {
+    let Some(section) = section.filter(|section| section.has_reading()) else {
+        return lang.pick("暂无数据", "아직 데이터가 없습니다", "No data yet").into();
     };
-    let providers = [s.show_claude_code, s.show_codex, s.show_antigravity];
-    let multiple = providers.iter().filter(|v| **v).count() > 1;
-    let antigravity_name = antigravity_label(s);
-    let names = ["Claude Code", "Codex", antigravity_name.as_str()];
-    let now = SystemTime::now();
-    let mut regions = Vec::new();
-    for (id, rect) in ring_slots(providers, height) {
-        let service = &s.monitor.services[id];
-        let usage = service.data.as_ref();
-        let mid = (rect.top + rect.bottom) / 2;
-        for (weekly, visible, top, bottom) in [
-            (false, s.show_session_window, 0, mid),
-            (true, s.show_weekly_window, mid, height),
-        ] {
-            if !visible {
-                continue;
-            }
-            let section = usage.map(|u| if weekly { &u.weekly } else { &u.session });
-            let mut text = tray_quota_line(lang, weekly, section.and_then(remaining_fraction));
-            if multiple {
-                text = format!("{} · {text}", names[id]);
-            }
-            if let Some(at) = format_precise_reset_time(
-                section
-                    .filter(|section| section.has_reading())
-                    .and_then(|section| section.resets_at)
-                    .filter(|&t| t > now),
-            ) {
-                text.push_str(&format!("\n{} {at}", lang.pick("重置", "초기화", "Resets")));
-            }
-            if let Some(error) = service.error {
-                text.push_str(&format!(
-                    "\n{}: {}",
-                    lang.pick("最近请求失败", "최근 요청 실패", "Latest request failed"),
-                    poll_error_display_label(error, s.language)
-                ));
-            }
-            regions.push((
-                RECT {
-                    left: rect.left - sc(RING_GAP) / 2,
-                    top,
-                    right: rect.right + sc(RING_GAP) / 2,
-                    bottom,
-                },
-                text,
-            ));
+    let Some(reset) = section.resets_at.filter(|&t| t > now) else {
+        return lang
+            .pick("暂无重置时间", "초기화 시각 정보 없음", "No reset time reported")
+            .into();
+    };
+    let secs = reset.duration_since(now).map_or(0, |d| d.as_secs());
+    let countdown = poller::format_countdown_from_secs(secs, strings);
+    let clock = match (
+        native_interop::system_time_to_local(reset),
+        native_interop::system_time_to_local(now),
+    ) {
+        (Some(at), Some(today))
+            if (at.wYear, at.wMonth, at.wDay) == (today.wYear, today.wMonth, today.wDay) =>
+        {
+            format!("{:02}:{:02}", at.wHour, at.wMinute)
         }
+        (Some(at), _) => format!(
+            "{:02}/{:02} {:02}:{:02}",
+            at.wMonth, at.wDay, at.wHour, at.wMinute
+        ),
+        _ => String::new(),
+    };
+    let lead = match lang {
+        TipLang::Chinese => format!("{countdown}后重置"),
+        TipLang::Korean => format!("{countdown} 후 초기화"),
+        TipLang::English => format!("Resets in {countdown}"),
+    };
+    if clock.is_empty() {
+        lead
+    } else {
+        format!("{lead} · {clock}")
     }
-    regions
+}
+
+/// "8/30" from the ledger's `YYYY-MM-DD`.
+fn short_day(day: &str) -> Option<String> {
+    let month: u32 = day.get(5..7)?.parse().ok()?;
+    let date: u32 = day.get(8..10)?.parse().ok()?;
+    Some(format!("{month}/{date}"))
+}
+
+/// Cumulative token section of the hover card for provider `index`
+/// (0 Claude Code, 1 Codex, 2 Antigravity app and CLI together).
+fn cumulative_card_stats(
+    lang: TipLang,
+    index: usize,
+) -> (Option<String>, Vec<crate::ring_card::CardStat>) {
+    use crate::ring_card::CardStat;
+    use crate::token_ledger::{format_tokens, format_usd};
+    let heading = lang.pick("累计用量", "누적 사용량", "All-time usage");
+    let Some(summary) = crate::token_ledger::summary() else {
+        let counting = lang.pick("正在统计…", "집계 중…", "Counting…");
+        return (Some(format!("{heading} · {counting}")), Vec::new());
+    };
+    let totals = summary.tools[index];
+    let title = match summary.since[index].as_deref().and_then(short_day) {
+        Some(day) => match lang {
+            TipLang::Chinese => format!("{heading} · 自 {day} 起"),
+            TipLang::Korean => format!("{heading} · {day}부터"),
+            TipLang::English => format!("{heading} · since {day}"),
+        },
+        None => heading.to_string(),
+    };
+    if totals.total() == 0 {
+        let none = lang.pick("此电脑上没有记录", "이 PC에 기록 없음", "No logs on this PC");
+        return (Some(format!("{title} · {none}")), Vec::new());
+    }
+    let (input, output, read, write) = (
+        lang.pick("输入", "입력", "Input"),
+        lang.pick("输出", "출력", "Output"),
+        lang.pick("读取", "읽기", "Read"),
+        lang.pick("写入", "쓰기", "Write"),
+    );
+    let mut stats = Vec::new();
+    if index == 0 {
+        stats.push(CardStat {
+            label: lang.pick("普通 token", "일반 토큰", "Regular tokens").into(),
+            value: format_tokens(totals.input + totals.output),
+            detail: Some(format!(
+                "{input} {} · {output} {}",
+                format_tokens(totals.input),
+                format_tokens(totals.output)
+            )),
+        });
+        stats.push(CardStat {
+            label: lang.pick("缓存 token", "캐시 토큰", "Cache tokens").into(),
+            value: format_tokens(totals.cache_read + totals.cache_write),
+            detail: Some(format!(
+                "{read} {} · {write} {}",
+                format_tokens(totals.cache_read),
+                format_tokens(totals.cache_write)
+            )),
+        });
+    } else {
+        let cache = lang.pick("缓存", "캐시", "Cached");
+        stats.push(CardStat {
+            label: lang.pick("token", "토큰", "Tokens").into(),
+            value: format_tokens(totals.total()),
+            detail: Some(format!(
+                "{input} {} · {cache} {} · {output} {}",
+                format_tokens(totals.input + totals.cache_write),
+                format_tokens(totals.cache_read),
+                format_tokens(totals.output)
+            )),
+        });
+    }
+    stats.push(CardStat {
+        label: lang.pick("按 API 价格估算", "API 환산 비용", "At API prices").into(),
+        value: format!("≈ {}", format_usd(totals.cost_usd)),
+        detail: None,
+    });
+    (Some(title), stats)
+}
+
+/// One tooltip line with the same totals, for the bar styles.
+fn cumulative_tooltip_line(lang: TipLang, index: usize) -> Option<String> {
+    use crate::token_ledger::{format_tokens, format_usd};
+    let summary = crate::token_ledger::summary()?;
+    let totals = summary.tools[index];
+    if totals.total() == 0 {
+        return None;
+    }
+    let heading = lang.pick("累计", "누적", "All-time");
+    let cost = format_usd(totals.cost_usd);
+    Some(if index == 0 {
+        let regular = format_tokens(totals.input + totals.output);
+        let cache = format_tokens(totals.cache_read + totals.cache_write);
+        match lang {
+            TipLang::Chinese => format!("{heading}: 普通 {regular} · 缓存 {cache} · ≈ {cost}"),
+            TipLang::Korean => format!("{heading}: 일반 {regular} · 캐시 {cache} · ≈ {cost}"),
+            TipLang::English => format!("{heading}: {regular} regular · {cache} cache · ≈ {cost}"),
+        }
+    } else {
+        let tokens = format_tokens(totals.total());
+        match lang {
+            TipLang::Chinese => format!("{heading}: {tokens} token · ≈ {cost}"),
+            TipLang::Korean => format!("{heading}: {tokens} 토큰 · ≈ {cost}"),
+            TipLang::English => format!("{heading}: {tokens} tokens · ≈ {cost}"),
+        }
+    })
+}
+
+/// What the hover card shows for one provider ring.
+fn ring_card_content(
+    s: &AppState,
+    index: usize,
+    target: Option<RingTarget>,
+) -> crate::ring_card::CardContent {
+    let lang = s.language.tip_lang();
+    let strings = s.language.strings();
+    let service = &s.monitor.services[index];
+    let usage = service.data.as_ref();
+    let dark = s.appearance.is_dark(s.is_dark);
+    let now = SystemTime::now();
+    let mut rows = Vec::new();
+    for (half, weekly, visible) in [
+        (0, false, s.show_session_window),
+        (1, true, s.show_weekly_window),
+    ] {
+        if !visible {
+            continue;
+        }
+        let section = usage.map(|u| if weekly { &u.weekly } else { &u.session });
+        let remaining = section.and_then(remaining_fraction);
+        let value = match remaining.map(|r| (r * 100.0).round() as i64) {
+            Some(percent) => match lang {
+                TipLang::Chinese => format!("剩余 {percent}%"),
+                TipLang::Korean => format!("{percent}% 남음"),
+                TipLang::English => format!("{percent}% left"),
+            },
+            None => "–".into(),
+        };
+        let used = section.map_or(0.0, |section| section.percentage);
+        rows.push(crate::ring_card::CardRow {
+            label: if weekly {
+                lang.pick("周额度", "주간 한도", "Weekly limit")
+            } else {
+                lang.pick("5 小时额度", "5시간 한도", "5-hour limit")
+            }
+            .into(),
+            value,
+            remaining,
+            fill: s.appearance.bar_color(WIDGET_PROVIDERS[index], used, dark),
+            detail: ring_card_reset_line(lang, strings, section, now),
+            emphasized: target == Some(RingTarget::Half(index, half)),
+        });
+    }
+    let app_names = ["Claude", "Codex", "Antigravity"];
+    let (stats_title, stats) = cumulative_card_stats(lang, index);
+    crate::ring_card::CardContent {
+        provider: WIDGET_PROVIDERS[index],
+        title: match index {
+            0 => "Claude Code".into(),
+            1 => "Codex".into(),
+            _ => antigravity_label(s),
+        },
+        rows,
+        stats_title,
+        stats,
+        warning: service.error.map(|error| {
+            format!(
+                "{}: {}",
+                lang.pick("最近请求失败", "최근 요청 실패", "Latest request failed"),
+                poll_error_display_label(error, s.language)
+            )
+        }),
+        hint: (target == Some(RingTarget::Icon(index)))
+            .then(|| strings.open_app.replace("{app}", app_names[index])),
+        dark,
+        language: s.language,
+        scale: f64::from(sc(1000)) / 1000.0,
+    }
+}
+
+/// Screen-space centre x, top and bottom of a provider's ring slot.
+fn ring_card_anchor(index: usize) -> Option<(f64, i32, i32)> {
+    let state = lock_state();
+    let s = state.as_ref()?;
+    if s.dragging || s.appearance.bar_style != BarStyle::Ring {
+        return None;
+    }
+    let hwnd = s.hwnd.to_hwnd();
+    unsafe {
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client).ok()?;
+        let (_, rect) = ring_slots(
+            [s.show_claude_code, s.show_codex, s.show_antigravity],
+            client.bottom,
+            s.appearance.ring_size,
+        )
+        .into_iter()
+        .find(|(id, _)| *id == index)?;
+        let mut origin = POINT { x: 0, y: 0 };
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return None;
+        }
+        Some((
+            f64::from(origin.x + (rect.left + rect.right) / 2),
+            origin.y,
+            origin.y + client.bottom,
+        ))
+    }
+}
+
+/// Draw the hover card for this frame, or hide it once it has faded out.
+fn update_ring_card() {
+    let (index, progress, center_x, target) = {
+        let hover = ring_hover();
+        (hover.card_index, hover.card_t, hover.card_x, hover.target)
+    };
+    let Some(index) = index.filter(|_| progress > 0.001) else {
+        crate::ring_card::hide();
+        return;
+    };
+    let Some((_, anchor_top, anchor_bottom)) = ring_card_anchor(index) else {
+        crate::ring_card::hide();
+        return;
+    };
+    let content = {
+        let state = lock_state();
+        let Some(s) = state.as_ref() else { return };
+        ring_card_content(s, index, target)
+    };
+    crate::ring_card::show(
+        &content,
+        &crate::ring_card::CardPlacement {
+            center_x: center_x.round() as i32,
+            anchor_top,
+            anchor_bottom,
+            progress,
+        },
+    );
 }
 
 fn update_quota_tooltips() {
@@ -2981,8 +3443,8 @@ fn update_quota_tooltips() {
         let state = lock_state();
         let Some(s) = state.as_ref() else { return };
         let mut regions = Vec::new();
-        if !s.dragging && s.appearance.bar_style == BarStyle::Ring {
-            regions = ring_tooltip_regions(s);
+        // The ring style shows details in its hover card instead of tooltips.
+        if s.appearance.bar_style == BarStyle::Ring {
         } else if !s.dragging {
             let lang = s.language.tip_lang();
             let count = active_model_count(s.show_claude_code, s.show_codex, s.show_antigravity);
@@ -3029,6 +3491,10 @@ This provider did not return quota in the latest update.",
                         text.push_str(&note);
                     }
                 }
+                if let Some(line) = cumulative_tooltip_line(lang, id) {
+                    text.push('\n');
+                    text.push_str(&line);
+                }
                 regions.push((
                     RECT {
                         left,
@@ -3057,8 +3523,11 @@ struct WidgetContent<'a> {
     visible_rows: [bool; 2],
     used: [[f64; 3]; 2],
     text: [[std::borrow::Cow<'a, str>; 3]; 2],
-    /// Hover animation progress per provider ring and half (0..=1).
-    ring_grow: [[f64; 2]; 3],
+    /// Hover spring per provider ring: positive unfolds the upper half,
+    /// negative the lower one.
+    ring_split: [f64; 3],
+    /// Hover animation progress per provider logo inside its ring (0..=1).
+    icon_grow: [f64; 3],
 }
 
 const WIDGET_PROVIDERS: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Antigravity];
@@ -3085,7 +3554,8 @@ impl WidgetContent<'static> {
                     s.antigravity_weekly_percent,
                 ],
             ],
-            ring_grow: ring_hover_grow(),
+            ring_split: ring_hover_split(),
+            icon_grow: ring_icon_grow(),
             text: [
                 values([
                     &s.session_text,
@@ -3115,6 +3585,7 @@ fn render_layered() {
         position_at_taskbar();
     }
     update_quota_tooltips();
+    update_ring_card();
 
     let (hwnd_val, embedded, content) = {
         let state = lock_state();
@@ -3324,9 +3795,12 @@ fn paint_content(hdc: HDC, width: i32, height: i32, content: &WidgetContent<'_>)
         if appearance.bar_style == BarStyle::Ring {
             // Rings are composited afterwards; only the logos are GDI-drawn.
             if !appearance.hide_provider_logos {
-                for (index, rect) in ring_slots(providers, height) {
+                for (index, rect) in ring_slots(providers, height, appearance.ring_size) {
                     let d = rect.right - rect.left;
-                    let size = (d * 7 / 16).max(sc(10));
+                    // A hovered logo grows slightly to show it opens its app.
+                    let t = content.icon_grow[index].clamp(0.0, 1.0);
+                    let ease = t * t * (3.0 - 2.0 * t);
+                    let size = (f64::from(ring_logo_size(d)) * (1.0 + 0.22 * ease)).round() as i32;
                     provider_icons::draw(
                         hdc,
                         rect.left + (d - size) / 2,
@@ -4128,9 +4602,18 @@ unsafe extern "system" fn wnd_proc(
                 SetCursor(cursor);
                 return LRESULT(1);
             }
+            if cursor_is_on_ring_icon(hwnd) {
+                let cursor = LoadCursorW(HINSTANCE::default(), IDC_HAND).unwrap_or_default();
+                SetCursor(cursor);
+                return LRESULT(1);
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDBLCLK => {
+            // The first click of a double-click already opened the app.
+            if matches!(ring_target_from_lparam(hwnd, lparam), Some(RingTarget::Icon(_))) {
+                return LRESULT(0);
+            }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let click_in_content = {
                 let state = lock_state();
@@ -4149,6 +4632,10 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let client_x = (lparam.0 & 0xFFFF) as i16 as i32;
             let client_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(RingTarget::Icon(index)) = ring_target_at(hwnd, client_x, client_y) {
+                ring_hover().pressed_icon = Some(index);
+                return LRESULT(0);
+            }
             if !is_drag_handle_point(client_x, client_y) {
                 return LRESULT(0);
             }
@@ -4270,6 +4757,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let pressed_icon = ring_hover().pressed_icon.take();
+            if let Some(index) = pressed_icon {
+                if ring_target_from_lparam(hwnd, lparam) == Some(RingTarget::Icon(index)) {
+                    launch_provider_app(hwnd, index);
+                }
+                return LRESULT(0);
+            }
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let drag_result = {
@@ -4523,6 +5017,9 @@ unsafe extern "system" fn wnd_proc(
                 | IDM_BAR_DOTS
                 | IDM_BAR_BATTERY
                 | IDM_BAR_RING
+                | IDM_RING_SMALL
+                | IDM_RING_MEDIUM
+                | IDM_RING_LARGE
                 | IDM_BAR_MEDIUM
                 | IDM_BAR_THIN
                 | IDM_BAR_THICK
@@ -4577,6 +5074,9 @@ unsafe extern "system" fn wnd_proc(
                                 IDM_BAR_DOTS => s.appearance.bar_style = BarStyle::Dots,
                                 IDM_BAR_BATTERY => s.appearance.bar_style = BarStyle::Battery,
                                 IDM_BAR_RING => s.appearance.bar_style = BarStyle::Ring,
+                                IDM_RING_SMALL => s.appearance.ring_size = RingSize::Small,
+                                IDM_RING_MEDIUM => s.appearance.ring_size = RingSize::Medium,
+                                IDM_RING_LARGE => s.appearance.ring_size = RingSize::Large,
                                 IDM_BAR_MEDIUM => s.appearance.bar_thickness = BarThickness::Medium,
                                 IDM_BAR_THIN => s.appearance.bar_thickness = BarThickness::Thin,
                                 IDM_BAR_THICK => s.appearance.bar_thickness = BarThickness::Thick,
@@ -5206,6 +5706,23 @@ mod appearance_preview;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_hover_spring_overshoots_slightly_then_settles() {
+        let (mut x, mut v) = (0.0, 0.0);
+        let mut peak: f64 = 0.0;
+        let mut settled_at = None;
+        for frame in 0..200 {
+            (x, v) = step_ring_spring(x, v, 1.0, 15.0);
+            peak = peak.max(x);
+            if settled_at.is_none() && (1.0 - x).abs() < 0.0015 && v.abs() < 0.00005 {
+                settled_at = Some(frame * 15);
+            }
+        }
+        // A firm spring: a few percent past the goal, never a wobble.
+        assert!(peak > 1.01 && peak < 1.06, "peak {peak}");
+        assert!(settled_at.is_some_and(|ms| ms < 600), "settled at {settled_at:?}");
+    }
 
     #[test]
     fn taskbar_watchdog_recovers_when_either_the_window_or_its_host_disappears() {

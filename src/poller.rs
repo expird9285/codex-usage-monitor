@@ -326,22 +326,34 @@ fn cli_refresh_token(source: &CredentialSource) {
         return;
     }
     match source {
-        CredentialSource::Windows(_) => cli_refresh_windows_token(),
+        CredentialSource::Windows(_) => {
+            // `claude mcp list` loads the claude.ai connectors, which renews the OAuth
+            // token without sending a model request. Only fall back to a one-word
+            // prompt when that left the token expired.
+            run_windows_claude_refresh(&["mcp", "list"], Duration::from_secs(60));
+            let renewed = read_credentials_from_source(source)
+                .is_some_and(|creds| !is_token_expired(creds.expires_at));
+            if !renewed {
+                diagnose::log(
+                    "Claude token still expired after `mcp list`; sending a one-word prompt",
+                );
+                run_windows_claude_refresh(&["-p", "."], Duration::from_secs(30));
+            }
+        }
         CredentialSource::Wsl { distro } => cli_refresh_wsl_token(distro),
     }
 }
 
-fn cli_refresh_windows_token() {
+fn run_windows_claude_refresh(args: &[&str], timeout: Duration) {
     if crate::privacy::passive_monitoring() {
         return;
     }
     let claude_path = resolve_windows_claude_path();
     let is_cmd = claude_path.to_lowercase().ends_with(".cmd");
     diagnose::log(format!(
-        "attempting Windows Claude token refresh via {claude_path}"
+        "attempting Windows Claude token refresh via {claude_path} {}",
+        args.join(" ")
     ));
-
-    let args: &[&str] = &["-p", "."];
 
     let mut cmd = if is_cmd {
         let mut c = Command::new("cmd.exe");
@@ -352,7 +364,9 @@ fn cli_refresh_windows_token() {
         c.args(args);
         c
     };
-    cmd.env_remove("CLAUDECODE")
+    // Run outside any project folder so no project-scoped MCP servers or settings load.
+    cmd.current_dir(std::env::temp_dir())
+        .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
@@ -370,13 +384,13 @@ fn cli_refresh_windows_token() {
         }
     };
 
-    // Wait up to 30 seconds — don't block the poll thread forever
+    // Don't block the poll thread forever.
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
-                if start.elapsed() > Duration::from_secs(30) {
+                if start.elapsed() > timeout {
                     let _ = child.kill();
                     break;
                 }
@@ -1745,7 +1759,7 @@ pub fn time_until_display_change(resets_at: Option<SystemTime>) -> Option<Durati
     Some(time_until_display_change_from_secs(remaining.as_secs()))
 }
 
-fn format_countdown_from_secs(total_secs: u64, strings: Strings) -> String {
+pub fn format_countdown_from_secs(total_secs: u64, strings: Strings) -> String {
     let total_mins = total_secs / 60;
     let total_hours = total_secs / 3600;
     let total_days = total_secs / 86400;

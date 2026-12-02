@@ -47,7 +47,8 @@ fn sample(
         visible_rows: [true; 2],
         used: USED,
         text,
-        ring_grow: [[0.0; 2]; 3],
+        ring_split: [0.0; 3],
+        icon_grow: [0.0; 3],
     }
 }
 

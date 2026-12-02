@@ -12,6 +12,19 @@ pub struct RingValues {
     pub weekly: Option<f64>,
 }
 
+/// Widget-ring look: fill colour per half (upper 5-hour, lower weekly) as
+/// `(r, g, b)`, and the stroke half-width as a fraction of the icon size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RingStyle {
+    pub fill: [(u8, u8, u8); 2],
+    pub half_width: f64,
+}
+
+/// Stroke half-widths for the thin / medium / thick bar settings.
+pub const RING_HALF_WIDTH_THIN: f64 = 0.042;
+pub const RING_HALF_WIDTH_MEDIUM: f64 = 0.062;
+pub const RING_HALF_WIDTH_THICK: f64 = 0.085;
+
 #[derive(Clone, Copy)]
 struct Rgba {
     r: f64,
@@ -30,7 +43,8 @@ const fn rgba(r: u8, g: u8, b: u8, a: f64) -> Rgba {
 }
 
 struct Palette {
-    fill: Rgba,
+    /// Upper (5-hour) and lower (weekly) half fill colours.
+    fill: [Rgba; 2],
     track: Rgba,
     diamond: Rgba,
 }
@@ -38,13 +52,13 @@ struct Palette {
 fn palette(dark_taskbar: bool) -> Palette {
     if dark_taskbar {
         Palette {
-            fill: rgba(0xD2, 0xD2, 0xD2, 1.0),
+            fill: [rgba(0xD2, 0xD2, 0xD2, 1.0); 2],
             track: rgba(0xFF, 0xFF, 0xFF, 0.20),
             diamond: rgba(0x9C, 0x9C, 0x9C, 1.0),
         }
     } else {
         Palette {
-            fill: rgba(0x3A, 0x3A, 0x3A, 1.0),
+            fill: [rgba(0x3A, 0x3A, 0x3A, 1.0); 2],
             track: rgba(0x00, 0x00, 0x00, 0.18),
             diamond: rgba(0x70, 0x70, 0x70, 1.0),
         }
@@ -64,9 +78,9 @@ struct Geometry {
 
 /// `reserve` is the fraction of the size kept free around the ring so a
 /// hovered half can grow into it.
-fn geometry(size: u32, reserve: f64) -> Geometry {
+fn geometry(size: u32, reserve: f64, half_width: f64) -> Geometry {
     let s = size as f64;
-    let half_w = (s * 0.042).max(0.9);
+    let half_w = (s * half_width).max(0.9);
     let outer = s * 0.5 - 0.35 - s * reserve;
     let ring_mid = outer - half_w;
     // Gap between the two halves at 3 and 9 o'clock: room for both round caps
@@ -126,20 +140,35 @@ fn in_diamond(g: &Geometry, dx: f64, dy: f64) -> bool {
     outside + qx.max(qy).min(0.0) - g.diamond_radius <= 0.0
 }
 
-fn grown(g: &Geometry, grow: f64) -> Geometry {
-    let grow = grow.clamp(0.0, 1.0);
+/// Share of the circle a hovered half unfolds to.
+const HOVER_SHARE: f64 = 0.7;
+
+/// The same ring moved outward by `lift` (0..≈1); the stroke keeps its width.
+fn lifted(g: &Geometry, lift: f64) -> Geometry {
     Geometry {
-        ring_mid: g.ring_mid + grow * g.size * 0.035,
-        half_w: g.half_w * (1.0 + 0.7 * grow),
+        ring_mid: g.ring_mid + lift.clamp(0.0, 1.2) * g.size * 0.035,
         ..*g
     }
+}
+
+/// Angular lengths of the upper (5-hour) and lower (weekly) arcs for a hover
+/// `split`: 0 is two equal halves, 1 the upper half unfolded to
+/// `HOVER_SHARE` of the circle, -1 the lower one. Values a little past ±1
+/// (a spring's overshoot) keep stretching smoothly.
+fn arc_lengths(g: &Geometry, split: f64) -> (f64, f64) {
+    let span = 2.0 * PI - 4.0 * g.half_gap;
+    let base = span / 2.0;
+    let unfolded = HOVER_SHARE * 2.0 * PI - 2.0 * g.half_gap;
+    let shortest = 2.0 * g.half_gap;
+    let upper = (base + (unfolded - base) * split).clamp(shortest, span - shortest);
+    (upper, span - upper)
 }
 
 fn sample(
     g: &Geometry,
     pal: &Palette,
     values: RingValues,
-    grow: [f64; 2],
+    split: f64,
     diamond: bool,
     x: f64,
     y: f64,
@@ -149,18 +178,18 @@ fn sample(
     if diamond && in_diamond(g, dx, dy) {
         return Some(pal.diamond);
     }
-    let half_len = PI - 2.0 * g.half_gap;
-    // Upper half: 9 o'clock -> 12 -> 3 o'clock. Lower half: 3 -> 6 -> 9.
-    for (start, value, grow) in [
-        (1.5 * PI + g.half_gap, values.session, grow[0]),
-        (0.5 * PI + g.half_gap, values.weekly, grow[1]),
+    let (upper, lower) = arc_lengths(g, split);
+    // Upper arc centred on 12 o'clock, lower on 6; both fill clockwise.
+    for (start, len, value, lift, fill) in [
+        (-upper / 2.0, upper, values.session, split, pal.fill[0]),
+        (PI - lower / 2.0, lower, values.weekly, -split, pal.fill[1]),
     ] {
-        let g = &grown(g, grow);
-        let fill_len = value.map_or(0.0, |v| v.clamp(0.0, 1.0) * half_len);
+        let g = &lifted(g, lift);
+        let fill_len = value.map_or(0.0, |v| v.clamp(0.0, 1.0) * len);
         if fill_len > 0.0 && on_arc(g, dx, dy, start, fill_len) {
-            return Some(pal.fill);
+            return Some(fill);
         }
-        if on_arc(g, dx, dy, start, half_len) {
+        if on_arc(g, dx, dy, start, len) {
             return Some(pal.track);
         }
     }
@@ -170,33 +199,45 @@ fn sample(
 /// Render a `size`x`size` icon as top-down BGRA with straight (non-premultiplied)
 /// alpha, the format `CreateIconIndirect` expects for 32-bit icons.
 pub fn render_bgra(size: u32, values: RingValues, dark_taskbar: bool) -> Vec<u8> {
-    render(size, values, dark_taskbar, true, 0.0, [0.0; 2])
+    let pal = palette(dark_taskbar);
+    render(
+        size,
+        values,
+        &pal,
+        true,
+        0.0,
+        RING_HALF_WIDTH_THIN,
+        0.0,
+    )
 }
 
 /// Same split ring without the centre diamond (the taskbar widget puts the
-/// provider logo there instead).
-/// `grow` (0..=1 per half: upper 5-hour, lower weekly) animates a hovered
-/// half slightly larger and thicker.
+/// provider logo there instead), drawn with the widget's colours and stroke.
+/// `split` animates hover: towards 1 the upper (5-hour) half lifts slightly
+/// and unfolds to 70% of the circle, towards -1 the lower (weekly) half does.
 pub fn render_ring_bgra(
     size: u32,
     values: RingValues,
     dark_taskbar: bool,
-    grow: [f64; 2],
+    style: RingStyle,
+    split: f64,
 ) -> Vec<u8> {
-    render(size, values, dark_taskbar, false, 0.07, grow)
+    let mut pal = palette(dark_taskbar);
+    pal.fill = style.fill.map(|(r, g, b)| rgba(r, g, b, 1.0));
+    render(size, values, &pal, false, 0.07, style.half_width, split)
 }
 
 fn render(
     size: u32,
     values: RingValues,
-    dark_taskbar: bool,
+    pal: &Palette,
     diamond: bool,
     reserve: f64,
-    grow: [f64; 2],
+    half_width: f64,
+    split: f64,
 ) -> Vec<u8> {
     const SS: u32 = 4;
-    let g = geometry(size, reserve);
-    let pal = palette(dark_taskbar);
+    let g = geometry(size, reserve, half_width);
     let mut out = vec![0u8; (size * size * 4) as usize];
     for py in 0..size {
         for px in 0..size {
@@ -205,7 +246,7 @@ fn render(
                 for sx in 0..SS {
                     let x = px as f64 + (sx as f64 + 0.5) / SS as f64;
                     let y = py as f64 + (sy as f64 + 0.5) / SS as f64;
-                    if let Some(c) = sample(&g, &pal, values, grow, diamond, x, y) {
+                    if let Some(c) = sample(&g, pal, values, split, diamond, x, y) {
                         r += c.r * c.a;
                         gg += c.g * c.a;
                         b += c.b * c.a;
@@ -229,6 +270,23 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hovered_half_unfolds_to_seventy_percent_of_the_circle() {
+        let g = geometry(64, 0.07, RING_HALF_WIDTH_MEDIUM);
+        let (upper, lower) = arc_lengths(&g, 0.0);
+        assert!((upper - lower).abs() < 1e-9);
+
+        // Each arc owns half of each neighbouring gap, so with its gaps the
+        // unfolded arc covers 70% of the circle.
+        let share = |len: f64| (len + 2.0 * g.half_gap) / (2.0 * PI);
+        let (upper, lower) = arc_lengths(&g, 1.0);
+        assert!((share(upper) - 0.7).abs() < 1e-9);
+        assert!((share(lower) - 0.3).abs() < 1e-9);
+        let (upper, lower) = arc_lengths(&g, -1.0);
+        assert!((share(lower) - 0.7).abs() < 1e-9);
+        assert!((share(upper) - 0.3).abs() < 1e-9);
+    }
 
     #[test]
     fn full_and_empty_halves_differ() {

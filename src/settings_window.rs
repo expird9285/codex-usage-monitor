@@ -679,6 +679,21 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                         BarThickness::Thick => IDM_BAR_THICK,
                     },
                 ),
+                Row::Choice {
+                    label: strings.ring_size.into(),
+                    items: vec![
+                        OptionItem::command(strings.ring_small, IDM_RING_SMALL),
+                        OptionItem::command(strings.ring_medium, IDM_RING_MEDIUM),
+                        OptionItem::command(strings.ring_large, IDM_RING_LARGE),
+                    ],
+                    selected: match a.ring_size {
+                        RingSize::Small => 0,
+                        RingSize::Medium => 1,
+                        RingSize::Large => 2,
+                    },
+                    enabled: a.bar_style == BarStyle::Ring,
+                    hint: None,
+                },
                 choice(
                     strings.text_size,
                     &[
