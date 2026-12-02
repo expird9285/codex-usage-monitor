@@ -98,6 +98,8 @@ struct CodexTokenData {
 #[derive(Deserialize)]
 struct CodexUsageResponse {
     rate_limit: Option<Option<Box<CodexRateLimitDetails>>>,
+    #[serde(default)]
+    rate_limit_reset_credits: Option<crate::reset_tickets::CodexResetCredits>,
 }
 
 #[derive(Deserialize)]
@@ -213,7 +215,11 @@ fn poll_claude_code() -> Result<UsageData, PollError> {
 
     let creds = refresh_or_fallback(creds)?;
 
-    fetch_usage_with_fallback(&creds.access_token)
+    let usage = fetch_usage_with_fallback(&creds.access_token)?;
+    if let Ok(agent) = build_agent() {
+        crate::reset_tickets::refresh_claude(&agent, &creds.access_token);
+    }
+    Ok(usage)
 }
 
 fn poll_codex() -> Result<UsageData, PollError> {
@@ -986,6 +992,8 @@ fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData,
         }
     };
 
+    let mut response = response;
+    crate::reset_tickets::set_codex(response.rate_limit_reset_credits.take().map(Into::into));
     codex_usage_from_response(response).ok_or(PollError::RequestFailed)
 }
 

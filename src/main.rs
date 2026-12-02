@@ -15,6 +15,7 @@ mod quota_refresh;
 mod quota_text;
 mod quota_tooltip;
 mod recovery_events;
+mod reset_tickets;
 mod reset_alerts;
 mod retry_after;
 mod ring_card;

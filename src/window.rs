@@ -2192,6 +2192,8 @@ fn composite_rings(pixels: &mut [u32], width: i32, height: i32, content: &Widget
 }
 
 const TIMER_RING_ANIM: usize = 8;
+/// While a card is pinned: watch for clicks outside the widget and the card.
+const TIMER_RING_PIN_WATCH: usize = 9;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 /// Linear duration of the logo hover grow.
 const RING_ANIM_MS: f64 = 140.0;
@@ -2219,6 +2221,10 @@ struct RingHover {
     icon_grow: [f64; 3],
     /// Logo the left button went down on; a release over the same logo opens its app.
     pressed_icon: Option<usize>,
+    /// Ring whose card a logo click pinned open; it stays after the mouse leaves.
+    pinned: Option<usize>,
+    /// A mouse button was down at the last pin-watch tick.
+    pin_watch_pressed: bool,
     /// Provider whose hover card is showing (kept while it fades out).
     card_index: Option<usize>,
     /// Card appearance spring: 0 hidden, 1 shown (overshoots slightly).
@@ -2237,6 +2243,8 @@ static RING_HOVER: Mutex<RingHover> = Mutex::new(RingHover {
     split_velocity: [0.0; 3],
     icon_grow: [0.0; 3],
     pressed_icon: None,
+    pinned: None,
+    pin_watch_pressed: false,
     card_index: None,
     card_t: 0.0,
     card_v: 0.0,
@@ -2364,6 +2372,98 @@ fn launch_provider_app(hwnd: HWND, index: usize) {
     }
 }
 
+/// Pin a ring's card open (or close it when it is already pinned).
+fn toggle_ring_pin(hwnd: HWND, index: usize) {
+    let pinned = {
+        let mut hover = ring_hover();
+        hover.pinned = if hover.pinned == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
+        hover.pin_watch_pressed = true;
+        hover.last = Some(Instant::now());
+        hover.pinned.is_some()
+    };
+    unsafe {
+        SetTimer(hwnd, TIMER_RING_ANIM, 15, None);
+        if pinned {
+            SetTimer(hwnd, TIMER_RING_PIN_WATCH, 50, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_RING_PIN_WATCH);
+        }
+    }
+}
+
+fn unpin_ring_card(hwnd: HWND) {
+    {
+        let mut hover = ring_hover();
+        if hover.pinned.take().is_none() {
+            return;
+        }
+        hover.last = Some(Instant::now());
+    }
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_RING_PIN_WATCH);
+        SetTimer(hwnd, TIMER_RING_ANIM, 15, None);
+    }
+}
+
+/// Close the pinned card on a click anywhere outside the widget and the card,
+/// or when the ring style is no longer shown.
+fn watch_ring_pin(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    let Some(index) = ring_hover().pinned else {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_RING_PIN_WATCH);
+        }
+        return;
+    };
+    if ring_card_anchor(index).is_none() {
+        unpin_ring_card(hwnd);
+        return;
+    }
+    let pressed = unsafe {
+        GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+    };
+    let newly_pressed = {
+        let mut hover = ring_hover();
+        !std::mem::replace(&mut hover.pin_watch_pressed, pressed) && pressed
+    };
+    if !newly_pressed {
+        return;
+    }
+    let mut point = POINT::default();
+    let outside = unsafe {
+        let mut widget = RECT::default();
+        GetCursorPos(&mut point).is_ok()
+            && GetWindowRect(hwnd, &mut widget).is_ok()
+            && !(point.x >= widget.left
+                && point.x < widget.right
+                && point.y >= widget.top
+                && point.y < widget.bottom)
+    };
+    if outside && !crate::ring_card::contains_point(point) {
+        unpin_ring_card(hwnd);
+    }
+}
+
+/// The pinned card's "open app" link was clicked.
+fn ring_card_link_clicked() {
+    let Some(index) = ring_hover().pinned else {
+        return;
+    };
+    let hwnd = {
+        let state = lock_state();
+        match state.as_ref() {
+            Some(s) => s.hwnd.to_hwnd(),
+            None => return,
+        }
+    };
+    unpin_ring_card(hwnd);
+    launch_provider_app(hwnd, index);
+}
+
 fn set_ring_hover(hwnd: HWND, target: Option<RingTarget>) {
     {
         let mut hover = RING_HOVER.lock().unwrap_or_else(|e| e.into_inner());
@@ -2426,9 +2526,12 @@ fn step_ring_spring(mut x: f64, mut v: f64, goal: f64, dt_ms: f64) -> (f64, f64)
 
 fn step_ring_animation(hwnd: HWND) {
     // The anchor takes the state lock, so look it up before locking the hover.
-    let hovered_index = match ring_hover().target {
-        Some(RingTarget::Half(index, _) | RingTarget::Icon(index)) => Some(index),
-        None => None,
+    let hovered_index = {
+        let hover = ring_hover();
+        match hover.target {
+            Some(RingTarget::Half(index, _) | RingTarget::Icon(index)) => Some(index),
+            None => hover.pinned,
+        }
     };
     let anchor = hovered_index.and_then(|index| Some((index, ring_card_anchor(index)?.0)));
     let settled = {
@@ -3069,6 +3172,7 @@ pub fn run() {
         // (WM_TIMER included), so a timer would never fire again.
         spawn_taskbar_watchdog();
         crate::token_ledger::spawn();
+        crate::ring_card::set_link_handler(ring_card_link_clicked);
 
         // Initial poll
         let send_hwnd = SendHwnd::from_hwnd(hwnd);
@@ -3307,10 +3411,89 @@ fn cumulative_tooltip_line(lang: TipLang, index: usize) -> Option<String> {
 }
 
 /// What the hover card shows for one provider ring.
+/// "12/11 07:00" in local time.
+fn month_day_time(at: SystemTime) -> Option<String> {
+    let local = native_interop::system_time_to_local(at)?;
+    Some(format!(
+        "{:02}/{:02} {:02}:{:02}",
+        local.wMonth, local.wDay, local.wHour, local.wMinute
+    ))
+}
+
+/// Limit-reset tickets for provider `index`: (value, detail), or `None` when
+/// the service does not report them (Antigravity) or has not answered yet.
+fn reset_ticket_text(lang: TipLang, index: usize) -> Option<(String, Option<String>)> {
+    let none = lang.pick("没有", "없음", "None");
+    match index {
+        0 => {
+            let resets = crate::reset_tickets::claude()?;
+            if resets.left == 0 {
+                return Some((none.into(), None));
+            }
+            let left = resets.left;
+            let value = match lang {
+                TipLang::Chinese => format!("剩余 {left} 次"),
+                TipLang::Korean => format!("{left}회 남음"),
+                TipLang::English => format!("{left} left"),
+            };
+            let usable = if resets.usable_now {
+                lang.pick("现在可用", "지금 사용 가능", "usable now")
+            } else {
+                lang.pick("现在不可用", "지금은 사용 불가", "not usable right now")
+            };
+            let detail = match resets.ends_at.and_then(month_day_time) {
+                Some(by) => match lang {
+                    TipLang::Chinese => format!("{by} 前 · {usable}"),
+                    TipLang::Korean => format!("{by}까지 · {usable}"),
+                    TipLang::English => format!("Use by {by} · {usable}"),
+                },
+                None => usable.to_string(),
+            };
+            Some((value, Some(detail)))
+        }
+        1 => {
+            let resets = crate::reset_tickets::codex()?;
+            if resets.available == 0 {
+                return Some((none.into(), None));
+            }
+            let (available, applicable) = (resets.available, resets.applicable);
+            Some(match lang {
+                TipLang::Chinese => (
+                    format!("{available} 张"),
+                    Some(format!("现在可用 {applicable} 张")),
+                ),
+                TipLang::Korean => (
+                    format!("{available}개"),
+                    Some(format!("지금 사용 가능 {applicable}개")),
+                ),
+                TipLang::English => (
+                    format!("{available} saved"),
+                    Some(format!("{applicable} usable now")),
+                ),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn reset_ticket_label(lang: TipLang) -> &'static str {
+    lang.pick("重置券", "리셋권", "Limit resets")
+}
+
+fn reset_ticket_tooltip_line(lang: TipLang, index: usize) -> Option<String> {
+    let (value, detail) = reset_ticket_text(lang, index)?;
+    let label = reset_ticket_label(lang);
+    Some(match detail {
+        Some(detail) => format!("{label}: {value} ({detail})"),
+        None => format!("{label}: {value}"),
+    })
+}
+
 fn ring_card_content(
     s: &AppState,
     index: usize,
     target: Option<RingTarget>,
+    pinned: bool,
 ) -> crate::ring_card::CardContent {
     let lang = s.language.tip_lang();
     let strings = s.language.strings();
@@ -3353,6 +3536,14 @@ fn ring_card_content(
     }
     let app_names = ["Claude", "Codex", "Antigravity"];
     let (stats_title, stats) = cumulative_card_stats(lang, index);
+    let extras = reset_ticket_text(lang, index)
+        .map(|(value, detail)| crate::ring_card::CardStat {
+            label: reset_ticket_label(lang).into(),
+            value,
+            detail,
+        })
+        .into_iter()
+        .collect();
     crate::ring_card::CardContent {
         provider: WIDGET_PROVIDERS[index],
         title: match index {
@@ -3361,6 +3552,7 @@ fn ring_card_content(
             _ => antigravity_label(s),
         },
         rows,
+        extras,
         stats_title,
         stats,
         warning: service.error.map(|error| {
@@ -3370,8 +3562,7 @@ fn ring_card_content(
                 poll_error_display_label(error, s.language)
             )
         }),
-        hint: (target == Some(RingTarget::Icon(index)))
-            .then(|| strings.open_app.replace("{app}", app_names[index])),
+        hint: pinned.then(|| strings.open_app.replace("{app}", app_names[index])),
         dark,
         language: s.language,
         scale: f64::from(sc(1000)) / 1000.0,
@@ -3410,9 +3601,15 @@ fn ring_card_anchor(index: usize) -> Option<(f64, i32, i32)> {
 
 /// Draw the hover card for this frame, or hide it once it has faded out.
 fn update_ring_card() {
-    let (index, progress, center_x, target) = {
+    let (index, progress, center_x, target, pinned) = {
         let hover = ring_hover();
-        (hover.card_index, hover.card_t, hover.card_x, hover.target)
+        (
+            hover.card_index,
+            hover.card_t,
+            hover.card_x,
+            hover.target,
+            hover.pinned,
+        )
     };
     let Some(index) = index.filter(|_| progress > 0.001) else {
         crate::ring_card::hide();
@@ -3425,7 +3622,7 @@ fn update_ring_card() {
     let content = {
         let state = lock_state();
         let Some(s) = state.as_ref() else { return };
-        ring_card_content(s, index, target)
+        ring_card_content(s, index, target, pinned == Some(index))
     };
     crate::ring_card::show(
         &content,
@@ -3434,6 +3631,7 @@ fn update_ring_card() {
             anchor_top,
             anchor_bottom,
             progress,
+            interactive: pinned == Some(index) && progress > 0.5,
         },
     );
 }
@@ -3490,6 +3688,10 @@ This provider did not return quota in the latest update.",
                         text.push('\n');
                         text.push_str(&note);
                     }
+                }
+                if let Some(line) = reset_ticket_tooltip_line(lang, id) {
+                    text.push('\n');
+                    text.push_str(&line);
                 }
                 if let Some(line) = cumulative_tooltip_line(lang, id) {
                     text.push('\n');
@@ -4568,6 +4770,7 @@ unsafe extern "system" fn wnd_proc(
                     begin_update_check(hwnd, false);
                 }
                 TIMER_RING_ANIM => step_ring_animation(hwnd),
+                TIMER_RING_PIN_WATCH => watch_ring_pin(hwnd),
                 _ => {}
             }
             LRESULT(0)
@@ -4760,7 +4963,7 @@ unsafe extern "system" fn wnd_proc(
             let pressed_icon = ring_hover().pressed_icon.take();
             if let Some(index) = pressed_icon {
                 if ring_target_from_lparam(hwnd, lparam) == Some(RingTarget::Icon(index)) {
-                    launch_provider_app(hwnd, index);
+                    toggle_ring_pin(hwnd, index);
                 }
                 return LRESULT(0);
             }

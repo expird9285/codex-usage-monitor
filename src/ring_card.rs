@@ -2,10 +2,13 @@
 //! ring with that provider's 5-hour and weekly quota, in place of a system
 //! tooltip that follows the cursor and covers the neighbouring rings.
 //!
-//! The card is a click-through layered popup. `window.rs` decides what it
-//! shows and animates where it sits; this module only draws and places it.
+//! The card is a layered popup. It lets clicks through while it only follows
+//! the hover; once pinned it takes clicks so its "open app" link works.
+//! `window.rs` decides what it shows and animates where it sits; this module
+//! draws and places it and reports clicks on the link.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -18,6 +21,7 @@ use crate::native_interop::{self, Color};
 use crate::provider_icons::{self, Provider};
 
 /// One quota window (5-hour or weekly) in the card.
+#[derive(Clone)]
 pub struct CardRow {
     pub label: String,
     /// Right-aligned headline, such as "62% 남음".
@@ -33,20 +37,26 @@ pub struct CardRow {
 
 /// One line of the cumulative-usage section: label left, value right, and an
 /// optional muted line beneath.
+#[derive(Clone)]
 pub struct CardStat {
     pub label: String,
     pub value: String,
     pub detail: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct CardContent {
     pub provider: Provider,
     pub title: String,
     pub rows: Vec<CardRow>,
+    /// Lines right after the quota rows, such as the limit-reset tickets.
+    pub extras: Vec<CardStat>,
     /// Heading of the stats section, drawn under a hairline after the rows.
     pub stats_title: Option<String>,
     pub stats: Vec<CardStat>,
     pub warning: Option<String>,
+    /// Last line; a clickable link (such as "Claude 열기") when the card is
+    /// interactive.
     pub hint: Option<String>,
     pub dark: bool,
     pub language: LanguageId,
@@ -55,6 +65,7 @@ pub struct CardContent {
 }
 
 /// Where the card goes, in screen pixels.
+#[derive(Clone, Copy)]
 pub struct CardPlacement {
     /// Horizontal centre of the hovered ring.
     pub center_x: i32,
@@ -64,9 +75,40 @@ pub struct CardPlacement {
     pub anchor_bottom: i32,
     /// 0..≈1 spring progress: fades in and rises into place.
     pub progress: f64,
+    /// Pinned: the card takes clicks and its hint works as a link.
+    pub interactive: bool,
 }
 
 static CARD_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Last frame, so the card can redraw itself when the link's hover changes.
+static LAST: Mutex<Option<(CardContent, CardPlacement)>> = Mutex::new(None);
+/// The link's rectangle in screen pixels while the card is interactive.
+static LINK: Mutex<Option<RECT>> = Mutex::new(None);
+static LINK_HOT: AtomicBool = AtomicBool::new(false);
+static ON_LINK: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// Called (on the UI thread) when the pinned card's link is clicked.
+pub fn set_link_handler(handler: fn()) {
+    *ON_LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
+}
+
+/// Whether a screen point lies on the visible card.
+pub fn contains_point(point: POINT) -> bool {
+    let existing = CARD_HWND.load(Ordering::Relaxed);
+    if existing == 0 {
+        return false;
+    }
+    let hwnd = HWND(existing as *mut _);
+    unsafe {
+        let mut rect = RECT::default();
+        IsWindowVisible(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut rect).is_ok()
+            && point.x >= rect.left
+            && point.x < rect.right
+            && point.y >= rect.top
+            && point.y < rect.bottom
+    }
+}
 
 struct Palette {
     background: Color,
@@ -143,6 +185,22 @@ fn stats_height(content: &CardContent) -> f64 {
     SECTION_GAP * 2.0 + title + lines + gaps
 }
 
+fn extras_height(content: &CardContent) -> f64 {
+    content
+        .extras
+        .iter()
+        .enumerate()
+        .map(|(index, extra)| {
+            let gap = if index == 0 && content.rows.is_empty() {
+                AFTER_HEADER
+            } else {
+                ROW_GAP
+            };
+            gap + LABEL_H + if extra.detail.is_some() { DETAIL_H } else { 0.0 }
+        })
+        .sum()
+}
+
 fn card_height(content: &CardContent) -> f64 {
     let rows = content.rows.len() as f64;
     let notes = content.warning.is_some() as u8 as f64 + content.hint.is_some() as u8 as f64;
@@ -154,12 +212,76 @@ fn card_height(content: &CardContent) -> f64 {
         } else {
             0.0
         }
+        + extras_height(content)
         + stats_height(content)
         + notes * (NOTE_GAP + NOTE_H)
 }
 
+fn cursor_on_link() -> bool {
+    let Some(link) = *LINK.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    let mut point = POINT::default();
+    let found = unsafe { GetCursorPos(&mut point).is_ok() };
+    found
+        && point.x >= link.left
+        && point.x < link.right
+        && point.y >= link.top
+        && point.y < link.bottom
+}
+
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+/// Redraw the last frame when the link's hover state changes.
+fn set_link_hot(hot: bool) {
+    if LINK_HOT.swap(hot, Ordering::Relaxed) == hot {
+        return;
+    }
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((content, placement)) = last {
+        show(&content, &placement);
+    }
+}
+
 unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    match msg {
+        // Clicking the card must not take focus from the user's window.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR if cursor_on_link() => {
+            if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                SetCursor(hand);
+            }
+            LRESULT(1)
+        }
+        WM_MOUSEMOVE => {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+            };
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut track);
+            set_link_hot(cursor_on_link());
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            set_link_hot(false);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if cursor_on_link() {
+                let handler = *ON_LINK.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(handler) = handler {
+                    handler();
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 fn card_hwnd() -> Option<HWND> {
@@ -204,6 +326,9 @@ fn card_hwnd() -> Option<HWND> {
 }
 
 pub fn hide() {
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LINK_HOT.store(false, Ordering::Relaxed);
     let existing = CARD_HWND.load(Ordering::Relaxed);
     if existing != 0 {
         unsafe {
@@ -238,8 +363,37 @@ pub fn show(content: &CardContent, placement: &CardPlacement) {
     let card_left = (placement.center_x - card_w / 2)
         .clamp(monitor.left + gap, (monitor.right - gap - card_w).max(monitor.left + gap));
 
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((content.clone(), *placement));
+    unsafe {
+        // Click-through while it only follows the hover.
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let transparent = WS_EX_TRANSPARENT.0 as isize;
+        let wanted = if placement.interactive {
+            style & !transparent
+        } else {
+            style | transparent
+        };
+        if wanted != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+        }
+    }
+    if !placement.interactive {
+        LINK_HOT.store(false, Ordering::Relaxed);
+    }
+    let link_style = if !placement.interactive {
+        LinkStyle::Plain
+    } else if LINK_HOT.load(Ordering::Relaxed) {
+        LinkStyle::Hot
+    } else {
+        LinkStyle::Link
+    };
+
     let screen_dc = unsafe { GetDC(HWND::default()) };
-    render(screen_dc, content, |mem_dc, width, height| unsafe {
+    let origin = POINT {
+        x: card_left - shadow,
+        y: card_top - shadow,
+    };
+    let link = render(screen_dc, content, link_style, |mem_dc, width, height| unsafe {
         let pt_src = POINT { x: 0, y: 0 };
         let pt_dst = POINT {
             x: card_left - shadow,
@@ -273,11 +427,36 @@ pub fn show(content: &CardContent, placement: &CardPlacement) {
     unsafe {
         ReleaseDC(HWND::default(), screen_dc);
     }
+    *LINK.lock().unwrap_or_else(|e| e.into_inner()) = link
+        .filter(|_| placement.interactive)
+        .map(|r| RECT {
+            left: r.left + origin.x,
+            top: r.top + origin.y,
+            right: r.right + origin.x,
+            bottom: r.bottom + origin.y,
+        });
+}
+
+/// How the hint line is drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum LinkStyle {
+    /// Muted note (the card only follows the hover).
+    Plain,
+    /// Clickable link.
+    Link,
+    /// Link under the cursor.
+    Hot,
 }
 
 /// Paint the whole card (shadow margin included) into a premultiplied 32-bit
 /// DIB and hand its DC to `present` along with the bitmap size.
-fn render(screen_dc: HDC, content: &CardContent, present: impl FnOnce(HDC, i32, i32)) {
+/// Returns the hint's rectangle in bitmap pixels.
+fn render(
+    screen_dc: HDC,
+    content: &CardContent,
+    link_style: LinkStyle,
+    present: impl FnOnce(HDC, i32, i32),
+) -> Option<RECT> {
     let s = content.scale;
     let px = |v: f64| (v * s).round() as i32;
     let shadow = px(SHADOW);
@@ -304,7 +483,7 @@ fn render(screen_dc: HDC, content: &CardContent, present: impl FnOnce(HDC, i32, 
             CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
         if dib.is_invalid() || bits.is_null() {
             let _ = DeleteDC(mem_dc);
-            return;
+            return None;
         }
         let old_bmp = SelectObject(mem_dc, dib);
         let pixels =
@@ -319,7 +498,7 @@ fn render(screen_dc: HDC, content: &CardContent, present: impl FnOnce(HDC, i32, 
         };
         // Opaque background first so ClearType text has real colour under it.
         pixels.fill(bgra(pal.background));
-        let bar_tops = paint_text(mem_dc, content, &pal, card, s);
+        let (bar_tops, link) = paint_text(mem_dc, content, &pal, card, s, link_style);
         let _ = GdiFlush();
         paint_bars(pixels, width, content, &pal, card, s, &bar_tops);
         apply_shape(pixels, width, height, &pal, card, s);
@@ -329,6 +508,7 @@ fn render(screen_dc: HDC, content: &CardContent, present: impl FnOnce(HDC, i32, 
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(dib);
         let _ = DeleteDC(mem_dc);
+        link
     }
 }
 
@@ -414,8 +594,10 @@ unsafe fn paint_text(
     pal: &Palette,
     card: Rect,
     s: f64,
-) -> Vec<i32> {
+    link_style: LinkStyle,
+) -> (Vec<i32>, Option<RECT>) {
     let mut bar_tops = Vec::with_capacity(content.rows.len());
+    let mut link = None;
     let px = |v: f64| (v * s).round() as i32;
     let left = card.x0 as i32 + px(PAD);
     let right = card.x1 as i32 - px(PAD);
@@ -464,6 +646,30 @@ unsafe fn paint_text(
         y += px(DETAIL_H);
     }
 
+    for (index, extra) in content.extras.iter().enumerate() {
+        y += px(if index == 0 && content.rows.is_empty() {
+            AFTER_HEADER
+        } else {
+            ROW_GAP
+        });
+        let line = |top: i32, h: f64| RECT {
+            left,
+            top,
+            right,
+            bottom: top + px(h),
+        };
+        SelectObject(hdc, label_font);
+        draw_text(hdc, &extra.label, line(y, LABEL_H), pal.secondary, DT_LEFT);
+        SelectObject(hdc, value_font);
+        draw_text(hdc, &extra.value, line(y, LABEL_H), pal.primary, DT_RIGHT);
+        y += px(LABEL_H);
+        if let Some(detail) = &extra.detail {
+            SelectObject(hdc, detail_font);
+            draw_text(hdc, detail, line(y, DETAIL_H), pal.muted, DT_LEFT);
+            y += px(DETAIL_H);
+        }
+    }
+
     if !content.stats.is_empty() || content.stats_title.is_some() {
         y += px(SECTION_GAP);
         let rule = RECT {
@@ -508,28 +714,78 @@ unsafe fn paint_text(
     }
 
     SelectObject(hdc, detail_font);
-    for (note, color) in [
-        (&content.warning, pal.warning),
-        (&content.hint, pal.secondary),
-    ] {
-        if let Some(note) = note {
-            y += px(NOTE_GAP);
-            let rect = RECT {
+    if let Some(warning) = &content.warning {
+        y += px(NOTE_GAP);
+        let rect = RECT {
+            left,
+            top: y,
+            right,
+            bottom: y + px(NOTE_H),
+        };
+        draw_text(hdc, warning, rect, pal.warning, DT_LEFT);
+        y += px(NOTE_H);
+    }
+    if let Some(hint) = &content.hint {
+        y += px(NOTE_GAP);
+        let text = if link_style == LinkStyle::Plain {
+            hint.clone()
+        } else {
+            format!("{hint} ›")
+        };
+        // Measure so only the words themselves are clickable.
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut measured = RECT {
+            left,
+            top: y,
+            right,
+            bottom: y + px(NOTE_H),
+        };
+        DrawTextW(
+            hdc,
+            &mut wide,
+            &mut measured,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let rect = RECT {
+            left,
+            top: y,
+            right: measured.right.min(right),
+            bottom: y + px(NOTE_H),
+        };
+        let color = match link_style {
+            LinkStyle::Plain => pal.secondary,
+            LinkStyle::Link | LinkStyle::Hot => pal.primary,
+        };
+        draw_text(hdc, &text, RECT { right, ..rect }, color, DT_LEFT);
+        if link_style == LinkStyle::Hot {
+            let text_h = measured.bottom - measured.top;
+            let base = y + (px(NOTE_H) + text_h) / 2 - px(1.0).max(1);
+            let underline = RECT {
                 left,
-                top: y,
-                right,
-                bottom: y + px(NOTE_H),
+                top: base,
+                right: rect.right,
+                bottom: base + px(1.0).max(1),
             };
-            draw_text(hdc, note, rect, color, DT_LEFT);
-            y += px(NOTE_H);
+            let brush = CreateSolidBrush(COLORREF(color.to_colorref()));
+            FillRect(hdc, &underline, brush);
+            let _ = DeleteObject(brush);
         }
+        // A slightly taller target than the text line.
+        link = Some(RECT {
+            left: rect.left - px(4.0),
+            top: rect.top - px(4.0),
+            right: rect.right + px(4.0),
+            bottom: rect.bottom + px(4.0),
+        });
+        y += px(NOTE_H);
     }
 
     SelectObject(hdc, previous);
     for font in [title_font, label_font, value_font, detail_font] {
         let _ = DeleteObject(font);
     }
-    bar_tops
+    let _ = y;
+    (bar_tops, link)
 }
 
 /// Signed distance from (x, y) to a rounded rectangle (negative inside).
@@ -681,6 +937,7 @@ mod tests {
                     emphasized: false,
                 })
                 .collect(),
+            extras: Vec::new(),
             stats_title: None,
             stats: Vec::new(),
             warning: warning.then(String::new),
@@ -698,6 +955,13 @@ mod tests {
             detail: Some(String::new()),
         });
         assert!(card_height(&with_stats) > card_height(&content(2, false)));
+        let mut with_extra = content(2, false);
+        with_extra.extras.push(CardStat {
+            label: String::new(),
+            value: String::new(),
+            detail: None,
+        });
+        assert!(card_height(&with_extra) > card_height(&content(2, false)));
     }
 
     #[test]
@@ -728,6 +992,11 @@ mod tests {
                         emphasized: false,
                     },
                 ],
+                extras: vec![CardStat {
+                    label: if dark { "리셋권" } else { "Limit resets" }.into(),
+                    value: if dark { "1회 남음" } else { "1 left" }.into(),
+                    detail: Some(if dark { "12/11 07:00까지 · 지금 사용 가능" } else { "Use by 12/11 07:00 · usable now" }.into()),
+                }],
                 stats_title: Some(if dark { "누적 사용량 · 8/30부터" } else { "All-time usage · since 8/30" }.into()),
                 stats: vec![
                     CardStat {
@@ -747,7 +1016,7 @@ mod tests {
                     },
                 ],
                 warning: None,
-                hint: (!dark).then(|| "Open Claude".to_string()),
+                hint: Some(if dark { "Claude 열기" } else { "Open Claude" }.to_string()),
                 dark,
                 language,
                 scale: 1.5,
@@ -755,7 +1024,8 @@ mod tests {
             let backdrop: u32 = if dark { 0x1F1F1F } else { 0xEEEEEE };
             unsafe {
                 let screen = GetDC(HWND::default());
-                render(screen, &content, |dc, width, height| {
+                let style = if dark { LinkStyle::Hot } else { LinkStyle::Link };
+                render(screen, &content, style, |dc, width, height| {
                     let bits = {
                         let bmp = GetCurrentObject(dc, OBJ_BITMAP);
                         let mut info = DIBSECTION::default();
