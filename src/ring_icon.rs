@@ -200,15 +200,7 @@ fn sample(
 /// alpha, the format `CreateIconIndirect` expects for 32-bit icons.
 pub fn render_bgra(size: u32, values: RingValues, dark_taskbar: bool) -> Vec<u8> {
     let pal = palette(dark_taskbar);
-    render(
-        size,
-        values,
-        &pal,
-        true,
-        0.0,
-        RING_HALF_WIDTH_THIN,
-        0.0,
-    )
+    render(size, values, &pal, true, 0.0, RING_HALF_WIDTH_THIN, 0.0)
 }
 
 /// Same split ring without the centre diamond (the taskbar widget puts the

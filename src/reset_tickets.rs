@@ -11,7 +11,8 @@ use serde::Deserialize;
 
 /// Claude refreshes at most this often; the list changes rarely.
 const CLAUDE_REFRESH: Duration = Duration::from_secs(10 * 60);
-const CLAUDE_RESETS_URL: &str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1";
+const CLAUDE_RESETS_URL: &str =
+    "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1";
 /// Used when no installed Claude Code version can be found.
 const FALLBACK_CLAUDE_CLI_VERSION: &str = "2.1.311";
 
@@ -131,7 +132,11 @@ fn parse_rfc3339(text: &str) -> Option<SystemTime> {
         _ => 0,
     };
     // Days from 1970-01-01 (proleptic Gregorian).
-    let (y, m) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
+    let (y, m) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let doy = (153 * m + 2) / 5 + day - 1;
@@ -149,7 +154,12 @@ fn installed_claude_cli_version() -> String {
         name.split('.').map(|part| part.parse().ok()).collect()
     };
     dirs::home_dir()
-        .map(|home| home.join(".local").join("share").join("claude").join("versions"))
+        .map(|home| {
+            home.join(".local")
+                .join("share")
+                .join("claude")
+                .join("versions")
+        })
         .and_then(|dir| std::fs::read_dir(dir).ok())
         .into_iter()
         .flatten()
@@ -176,7 +186,10 @@ pub fn refresh_claude(agent: &ureq::Agent, token: &str) {
         }
         state.claude_checked = Some(Instant::now());
     }
-    let user_agent = format!("claude-cli/{} (external, cli)", installed_claude_cli_version());
+    let user_agent = format!(
+        "claude-cli/{} (external, cli)",
+        installed_claude_cli_version()
+    );
     let body = agent
         .get(CLAUDE_RESETS_URL)
         .set("Authorization", &format!("Bearer {token}"))

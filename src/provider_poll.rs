@@ -375,14 +375,18 @@ impl Service {
         clock: Instant,
         lang: crate::localization::TipLang,
     ) -> String {
-        let mut text =
-            self.history
-                .description(now, lang, self.error.is_none(), self.interval_ms);
+        let mut text = self
+            .history
+            .description(now, lang, self.error.is_none(), self.interval_ms);
         if self.in_flight.is_some() {
-            text.push_str(lang.pick("
-正在刷新…", "
-새로 고치는 중…", "
-Refreshing…"));
+            text.push_str(lang.pick(
+                "
+正在刷新…",
+                "
+새로 고치는 중…",
+                "
+Refreshing…",
+            ));
         } else if self.enabled {
             let delay = self.due.saturating_duration_since(clock);
             let time = now
@@ -391,15 +395,21 @@ Refreshing…"));
                 .map(|t| format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond))
                 .unwrap_or_else(|| "--".into());
             let label = if self.auth.is_some() {
-                lang.pick("下次检查登录凭据", "다음 로그인 정보 확인", "Next credential check")
+                lang.pick(
+                    "下次检查登录凭据",
+                    "다음 로그인 정보 확인",
+                    "Next credential check",
+                )
             } else if self.error.is_some() {
                 lang.pick("下次重试", "다음 재시도", "Next retry")
             } else {
                 lang.pick("下次刷新", "다음 새로 고침", "Next refresh")
             };
             let sep = lang.pick("：", ": ", "：");
-            text.push_str(&format!("
-{label}{sep}{time}"));
+            text.push_str(&format!(
+                "
+{label}{sep}{time}"
+            ));
         }
         if let Some(error) = self.error {
             use crate::localization::TipLang;
@@ -607,7 +617,8 @@ mod tests {
             .description(wall, now, crate::localization::TipLang::English)
             .contains("Refreshing"));
         complete(&mut monitor, &job, Ok(usage(20.0)), now, wall);
-        let description = monitor.services[0].description(wall, now, crate::localization::TipLang::Chinese);
+        let description =
+            monitor.services[0].description(wall, now, crate::localization::TipLang::Chinese);
         assert!(description.contains("下次刷新："));
         assert!(!description.contains("正在刷新"));
         monitor.force(now, true);

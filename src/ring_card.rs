@@ -178,7 +178,12 @@ fn stats_height(content: &CardContent) -> f64 {
         .sum();
     let gaps = content.stats.len().saturating_sub(1) as f64 * STAT_GAP;
     let title = if content.stats_title.is_some() {
-        SECTION_TITLE_H + if content.stats.is_empty() { 0.0 } else { STAT_GAP }
+        SECTION_TITLE_H
+            + if content.stats.is_empty() {
+                0.0
+            } else {
+                STAT_GAP
+            }
     } else {
         0.0
     };
@@ -196,7 +201,12 @@ fn extras_height(content: &CardContent) -> f64 {
             } else {
                 ROW_GAP
             };
-            gap + LABEL_H + if extra.detail.is_some() { DETAIL_H } else { 0.0 }
+            gap + LABEL_H
+                + if extra.detail.is_some() {
+                    DETAIL_H
+                } else {
+                    0.0
+                }
         })
         .sum()
 }
@@ -207,7 +217,8 @@ fn card_height(content: &CardContent) -> f64 {
     PAD * 2.0
         + HEADER_H
         + if rows > 0.0 {
-            AFTER_HEADER + rows * (LABEL_H + BAR_GAP + BAR_H + BAR_GAP + DETAIL_H)
+            AFTER_HEADER
+                + rows * (LABEL_H + BAR_GAP + BAR_H + BAR_GAP + DETAIL_H)
                 + (rows - 1.0) * ROW_GAP
         } else {
             0.0
@@ -243,7 +254,12 @@ fn set_link_hot(hot: bool) {
     }
 }
 
-unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn card_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         // Clicking the card must not take focus from the user's window.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -302,11 +318,7 @@ fn card_hwnd() -> Option<HWND> {
         RegisterClassExW(&wc);
         // Click-through, never activated, above the taskbar.
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED
-                | WS_EX_TRANSPARENT
-                | WS_EX_TOOLWINDOW
-                | WS_EX_TOPMOST
-                | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             class,
             w!(""),
             WS_POPUP,
@@ -360,8 +372,10 @@ pub fn show(content: &CardContent, placement: &CardPlacement) {
     } else {
         placement.anchor_bottom + gap - rise
     };
-    let card_left = (placement.center_x - card_w / 2)
-        .clamp(monitor.left + gap, (monitor.right - gap - card_w).max(monitor.left + gap));
+    let card_left = (placement.center_x - card_w / 2).clamp(
+        monitor.left + gap,
+        (monitor.right - gap - card_w).max(monitor.left + gap),
+    );
 
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((content.clone(), *placement));
     unsafe {
@@ -393,43 +407,47 @@ pub fn show(content: &CardContent, placement: &CardPlacement) {
         x: card_left - shadow,
         y: card_top - shadow,
     };
-    let link = render(screen_dc, content, link_style, |mem_dc, width, height| unsafe {
-        let pt_src = POINT { x: 0, y: 0 };
-        let pt_dst = POINT {
-            x: card_left - shadow,
-            y: card_top - shadow,
-        };
-        let size = SIZE {
-            cx: width,
-            cy: height,
-        };
-        let blend = BLENDFUNCTION {
-            BlendOp: 0,
-            BlendFlags: 0,
-            SourceConstantAlpha: (progress.clamp(0.0, 1.0) * 255.0).round() as u8,
-            AlphaFormat: 1,
-        };
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            screen_dc,
-            Some(&pt_dst),
-            Some(&size),
-            mem_dc,
-            Some(&pt_src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-        if !IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-    });
+    let link = render(
+        screen_dc,
+        content,
+        link_style,
+        |mem_dc, width, height| unsafe {
+            let pt_src = POINT { x: 0, y: 0 };
+            let pt_dst = POINT {
+                x: card_left - shadow,
+                y: card_top - shadow,
+            };
+            let size = SIZE {
+                cx: width,
+                cy: height,
+            };
+            let blend = BLENDFUNCTION {
+                BlendOp: 0,
+                BlendFlags: 0,
+                SourceConstantAlpha: (progress.clamp(0.0, 1.0) * 255.0).round() as u8,
+                AlphaFormat: 1,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                Some(&pt_dst),
+                Some(&size),
+                mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        },
+    );
     unsafe {
         ReleaseDC(HWND::default(), screen_dc);
     }
-    *LINK.lock().unwrap_or_else(|e| e.into_inner()) = link
-        .filter(|_| placement.interactive)
-        .map(|r| RECT {
+    *LINK.lock().unwrap_or_else(|e| e.into_inner()) =
+        link.filter(|_| placement.interactive).map(|r| RECT {
             left: r.left + origin.x,
             top: r.top + origin.y,
             right: r.right + origin.x,
@@ -486,8 +504,7 @@ fn render(
             return None;
         }
         let old_bmp = SelectObject(mem_dc, dib);
-        let pixels =
-            std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
 
         let pal = palette(content.dark);
         let card = Rect {
@@ -561,7 +578,11 @@ unsafe fn create_font(language: LanguageId, px: i32, bold: bool) -> HFONT {
         0,
         0,
         0,
-        if bold { FW_SEMIBOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+        if bold {
+            FW_SEMIBOLD.0 as i32
+        } else {
+            FW_NORMAL.0 as i32
+        },
         0,
         0,
         0,
@@ -611,7 +632,13 @@ unsafe fn paint_text(
     let previous = SelectObject(hdc, title_font);
 
     let logo = px(LOGO);
-    provider_icons::draw(hdc, left, y + (px(HEADER_H) - logo) / 2, logo, content.provider);
+    provider_icons::draw(
+        hdc,
+        left,
+        y + (px(HEADER_H) - logo) / 2,
+        logo,
+        content.provider,
+    );
     let header = RECT {
         left: left + logo + px(8.0),
         top: y,
@@ -635,7 +662,11 @@ unsafe fn paint_text(
             bottom: top + px(h),
         };
         SelectObject(hdc, label_font);
-        let label_color = if row.emphasized { pal.primary } else { pal.secondary };
+        let label_color = if row.emphasized {
+            pal.primary
+        } else {
+            pal.secondary
+        };
         draw_text(hdc, &row.label, line(y, LABEL_H), label_color, DT_LEFT);
         SelectObject(hdc, value_font);
         draw_text(hdc, &row.value, line(y, LABEL_H), pal.primary, DT_RIGHT);
@@ -976,41 +1007,104 @@ mod tests {
                 title: "Claude Code".into(),
                 rows: vec![
                     CardRow {
-                        label: if dark { "5시간 한도" } else { "5-hour limit" }.into(),
+                        label: if dark {
+                            "5시간 한도"
+                        } else {
+                            "5-hour limit"
+                        }
+                        .into(),
                         value: if dark { "62% 남음" } else { "62% left" }.into(),
                         remaining: Some(0.62),
                         fill: Color::from_hex("#D97757"),
-                        detail: if dark { "2시간 14분 후 초기화 · 16:30" } else { "Resets in 2h 14m · 16:30" }.into(),
+                        detail: if dark {
+                            "2시간 14분 후 초기화 · 16:30"
+                        } else {
+                            "Resets in 2h 14m · 16:30"
+                        }
+                        .into(),
                         emphasized: true,
                     },
                     CardRow {
-                        label: if dark { "주간 한도" } else { "Weekly limit" }.into(),
+                        label: if dark {
+                            "주간 한도"
+                        } else {
+                            "Weekly limit"
+                        }
+                        .into(),
                         value: if dark { "18% 남음" } else { "18% left" }.into(),
                         remaining: Some(0.18),
                         fill: Color::from_hex("#D97757"),
-                        detail: if dark { "3일 후 초기화 · 12/05 09:00" } else { "Resets in 3d · 12/05 09:00" }.into(),
+                        detail: if dark {
+                            "3일 후 초기화 · 12/05 09:00"
+                        } else {
+                            "Resets in 3d · 12/05 09:00"
+                        }
+                        .into(),
                         emphasized: false,
                     },
                 ],
                 extras: vec![CardStat {
                     label: if dark { "리셋권" } else { "Limit resets" }.into(),
                     value: if dark { "1회 남음" } else { "1 left" }.into(),
-                    detail: Some(if dark { "12/11 07:00까지 · 지금 사용 가능" } else { "Use by 12/11 07:00 · usable now" }.into()),
+                    detail: Some(
+                        if dark {
+                            "12/11 07:00까지 · 지금 사용 가능"
+                        } else {
+                            "Use by 12/11 07:00 · usable now"
+                        }
+                        .into(),
+                    ),
                 }],
-                stats_title: Some(if dark { "누적 사용량 · 8/30부터" } else { "All-time usage · since 8/30" }.into()),
+                stats_title: Some(
+                    if dark {
+                        "누적 사용량 · 8/30부터"
+                    } else {
+                        "All-time usage · since 8/30"
+                    }
+                    .into(),
+                ),
                 stats: vec![
                     CardStat {
-                        label: if dark { "일반 토큰" } else { "Regular tokens" }.into(),
+                        label: if dark {
+                            "일반 토큰"
+                        } else {
+                            "Regular tokens"
+                        }
+                        .into(),
                         value: "3.2M".into(),
-                        detail: Some(if dark { "입력 8.5K · 출력 3.2M" } else { "Input 8.5K · Output 3.2M" }.into()),
+                        detail: Some(
+                            if dark {
+                                "입력 8.5K · 출력 3.2M"
+                            } else {
+                                "Input 8.5K · Output 3.2M"
+                            }
+                            .into(),
+                        ),
                     },
                     CardStat {
-                        label: if dark { "캐시 토큰" } else { "Cache tokens" }.into(),
+                        label: if dark {
+                            "캐시 토큰"
+                        } else {
+                            "Cache tokens"
+                        }
+                        .into(),
                         value: "835M".into(),
-                        detail: Some(if dark { "읽기 821M · 쓰기 14.7M" } else { "Read 821M · Write 14.7M" }.into()),
+                        detail: Some(
+                            if dark {
+                                "읽기 821M · 쓰기 14.7M"
+                            } else {
+                                "Read 821M · Write 14.7M"
+                            }
+                            .into(),
+                        ),
                     },
                     CardStat {
-                        label: if dark { "API 환산 비용" } else { "API-price cost" }.into(),
+                        label: if dark {
+                            "API 환산 비용"
+                        } else {
+                            "API-price cost"
+                        }
+                        .into(),
                         value: "≈ $331".into(),
                         detail: None,
                     },
@@ -1024,7 +1118,11 @@ mod tests {
             let backdrop: u32 = if dark { 0x1F1F1F } else { 0xEEEEEE };
             unsafe {
                 let screen = GetDC(HWND::default());
-                let style = if dark { LinkStyle::Hot } else { LinkStyle::Link };
+                let style = if dark {
+                    LinkStyle::Hot
+                } else {
+                    LinkStyle::Link
+                };
                 render(screen, &content, style, |dc, width, height| {
                     let bits = {
                         let bmp = GetCurrentObject(dc, OBJ_BITMAP);
@@ -1058,9 +1156,15 @@ mod tests {
                             let dst = (backdrop >> shift) & 0xFF;
                             (src + dst * (255 - a) / 255).min(255) << shift
                         };
-                        bmp.extend_from_slice(&(0xFF00_0000 | ch(16) | ch(8) | ch(0)).to_le_bytes());
+                        bmp.extend_from_slice(
+                            &(0xFF00_0000 | ch(16) | ch(8) | ch(0)).to_le_bytes(),
+                        );
                     }
-                    let name = if dark { "card-dark.bmp" } else { "card-light.bmp" };
+                    let name = if dark {
+                        "card-dark.bmp"
+                    } else {
+                        "card-light.bmp"
+                    };
                     std::fs::write(directory.join(name), bmp).unwrap();
                 });
                 ReleaseDC(HWND::default(), screen);
