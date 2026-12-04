@@ -13,7 +13,7 @@ use windows::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW,
 };
 
-use crate::token_ledger::Summary;
+use crate::token_ledger::{Summary, Totals};
 
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
 const ENDPOINT_PATH: &str = "/v1/token-totals";
@@ -177,6 +177,70 @@ struct Snapshot<'a> {
     claude: u64,
     codex: u64,
     antigravity: u64,
+    breakdown: ByProvider<TokenCounts<u64>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ByProvider<T> {
+    claude: T,
+    codex: T,
+    antigravity: T,
+}
+
+impl<T> From<[T; 3]> for ByProvider<T> {
+    fn from([claude, codex, antigravity]: [T; 3]) -> Self {
+        Self {
+            claude,
+            codex,
+            antigravity,
+        }
+    }
+}
+
+impl<T> ByProvider<T> {
+    fn into_array(self) -> [T; 3] {
+        [self.claude, self.codex, self.antigravity]
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct TokenCounts<T> {
+    input: T,
+    output: T,
+    cache_read: T,
+    cache_write: T,
+}
+
+impl From<Totals> for TokenCounts<u64> {
+    fn from(totals: Totals) -> Self {
+        Self {
+            input: totals.input,
+            output: totals.output,
+            cache_read: totals.cache_read,
+            cache_write: totals.cache_write,
+        }
+    }
+}
+
+impl TokenCounts<String> {
+    fn summarize(self, total: u64) -> Option<Breakdown> {
+        let regular = self
+            .input
+            .parse::<u64>()
+            .ok()?
+            .checked_add(self.output.parse().ok()?)?;
+        let cache = self
+            .cache_read
+            .parse::<u64>()
+            .ok()?
+            .checked_add(self.cache_write.parse().ok()?)?;
+        let unclassified = total.checked_sub(regular.checked_add(cache)?)?;
+        Some(Breakdown {
+            regular,
+            cache,
+            unclassified,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -186,6 +250,7 @@ struct CombinedTotals {
     antigravity: String,
     #[serde(default)]
     devices: Vec<Device>,
+    breakdown: Option<ByProvider<TokenCounts<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -195,9 +260,22 @@ struct Device {
 }
 
 struct SyncResult {
-    totals: [u64; 3],
+    usage: [CombinedUsage; 3],
     devices: Vec<Device>,
     device_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Breakdown {
+    pub regular: u64,
+    pub cache: u64,
+    pub unclassified: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CombinedUsage {
+    pub total: u64,
+    pub breakdown: Option<Breakdown>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -257,8 +335,8 @@ pub fn request_sync() {
     }
 }
 
-pub fn combined_total(provider: usize) -> Option<u64> {
-    state().result.as_ref()?.totals.get(provider).copied()
+pub fn combined_usage(provider: usize) -> Option<CombinedUsage> {
+    state().result.as_ref()?.usage.get(provider).copied()
 }
 
 #[derive(Default)]
@@ -320,6 +398,7 @@ fn exchange(config: &Config, local: &Summary) -> Option<SyncResult> {
         claude,
         codex,
         antigravity,
+        breakdown: local.tools.map(TokenCounts::from).into(),
     };
     let tls = native_tls::TlsConnector::new().ok()?;
     let response = ureq::AgentBuilder::new()
@@ -344,24 +423,85 @@ fn exchange(config: &Config, local: &Summary) -> Option<SyncResult> {
     if bytes.len() as u64 > MAX_RESPONSE_BYTES {
         return None;
     }
-    let totals: CombinedTotals = serde_json::from_slice(&bytes).ok()?;
+    parse_result(&bytes, [claude, codex, antigravity], &config.device_id)
+}
+
+fn parse_result(bytes: &[u8], local: [u64; 3], device_id: &str) -> Option<SyncResult> {
+    let totals: CombinedTotals = serde_json::from_slice(bytes).ok()?;
     let combined = [
         totals.claude.parse().ok()?,
         totals.codex.parse().ok()?,
         totals.antigravity.parse().ok()?,
     ];
-    (combined[0] >= claude && combined[1] >= codex && combined[2] >= antigravity).then_some(
-        SyncResult {
-            totals: combined,
-            devices: totals.devices,
-            device_id: config.device_id.clone(),
-        },
-    )
+    if combined
+        .into_iter()
+        .zip(local)
+        .any(|(combined, local)| combined < local)
+    {
+        return None;
+    }
+    let mut usage = combined.map(|total| CombinedUsage {
+        total,
+        breakdown: None,
+    });
+    if let Some(breakdown) = totals.breakdown {
+        for (usage, counts) in usage.iter_mut().zip(breakdown.into_array()) {
+            usage.breakdown = counts.summarize(usage.total);
+        }
+    }
+    Some(SyncResult {
+        usage,
+        devices: totals.devices,
+        device_id: device_id.into(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_combined_token_breakdowns_without_reclassifying_legacy_totals() {
+        let result = parse_result(
+            br#"{
+            "claude":"100", "codex":"70", "antigravity":"0",
+            "breakdown": {
+                "claude": {"input":"20","output":"10","cache_read":"25","cache_write":"5"},
+                "codex": {"input":"20","output":"10","cache_read":"40","cache_write":"0"},
+                "antigravity": {"input":"0","output":"0","cache_read":"0","cache_write":"0"}
+            }
+        }"#,
+            [60, 70, 0],
+            "test-pc",
+        )
+        .unwrap();
+        assert_eq!(
+            result.usage[0],
+            CombinedUsage {
+                total: 100,
+                breakdown: Some(Breakdown {
+                    regular: 30,
+                    cache: 30,
+                    unclassified: 40
+                }),
+            }
+        );
+        assert_eq!(result.usage[1].breakdown.unwrap().unclassified, 0);
+
+        let legacy = parse_result(
+            br#"{"claude":"100", "codex":"70", "antigravity":"0"}"#,
+            [60, 70, 0],
+            "test-pc",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.usage[0],
+            CombinedUsage {
+                total: 100,
+                breakdown: None
+            }
+        );
+    }
 
     #[test]
     fn existing_config_keeps_device_identity_and_enables_sync() {

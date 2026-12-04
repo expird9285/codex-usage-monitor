@@ -3494,12 +3494,38 @@ fn cumulative_tooltip_line(lang: TipLang, index: usize) -> Option<String> {
     })
 }
 
-fn combined_token_total(lang: TipLang, index: usize) -> Option<(&'static str, String)> {
-    let tokens = crate::token_sync::combined_total(index)?;
-    Some((
-        lang.pick("设备合计 token", "기기 합산 토큰", "Tokens across devices"),
-        crate::token_ledger::format_tokens(tokens),
-    ))
+fn combined_token_stats(lang: TipLang, index: usize) -> Vec<crate::ring_card::CardStat> {
+    use crate::ring_card::CardStat;
+    use crate::token_ledger::format_tokens;
+
+    let Some(usage) = crate::token_sync::combined_usage(index) else {
+        return Vec::new();
+    };
+    let mut stats = vec![CardStat {
+        label: lang
+            .pick("设备合计 token", "기기 합산 토큰", "Tokens across devices")
+            .into(),
+        value: format_tokens(usage.total),
+        detail: usage.breakdown.map(|counts| {
+            let regular = lang.pick("普通", "일반", "Regular");
+            let cache = lang.pick("缓存", "캐시", "Cache");
+            format!(
+                "{regular} {} · {cache} {}",
+                format_tokens(counts.regular),
+                format_tokens(counts.cache)
+            )
+        }),
+    }];
+    if let Some(counts) = usage.breakdown.filter(|counts| counts.unclassified > 0) {
+        stats.push(CardStat {
+            label: lang
+                .pick("未分类 token", "미분류 토큰", "Unclassified tokens")
+                .into(),
+            value: format_tokens(counts.unclassified),
+            detail: None,
+        });
+    }
+    stats
 }
 
 /// What the hover card shows for one provider ring.
@@ -3636,13 +3662,7 @@ fn ring_card_content(
         .into_iter()
         .collect();
     if s.popup.all_time_usage {
-        if let Some((label, value)) = combined_token_total(lang, index) {
-            extras.push(crate::ring_card::CardStat {
-                label: label.into(),
-                value,
-                detail: None,
-            });
-        }
+        extras.extend(combined_token_stats(lang, index));
     }
     crate::ring_card::CardContent {
         provider: WIDGET_PROVIDERS[index],
@@ -3803,8 +3823,11 @@ This provider did not return quota in the latest update.",
                         text.push('\n');
                         text.push_str(&line);
                     }
-                    if let Some((label, value)) = combined_token_total(lang, id) {
-                        text.push_str(&format!("\n{label} · {value}"));
+                    for stat in combined_token_stats(lang, id) {
+                        text.push_str(&format!("\n{} · {}", stat.label, stat.value));
+                        if let Some(detail) = stat.detail {
+                            text.push_str(&format!(" ({detail})"));
+                        }
                     }
                 }
                 regions.push((

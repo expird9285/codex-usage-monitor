@@ -2,6 +2,7 @@ const MAX_BODY_BYTES = 1024;
 const DEVICE_ID = /^[A-Za-z0-9_-]{1,64}$/u;
 const TOKEN = /^[A-Za-z0-9_-]{32,128}$/u;
 const ENCODER = new TextEncoder();
+const PROVIDERS = ["claude", "codex", "antigravity"];
 
 // Snapshots can be resent or arrive late without adding the same usage again.
 const UPSERT = `
@@ -37,6 +38,31 @@ const DEVICES = `
     ORDER BY COALESCE(names.device_name, totals.device_id) COLLATE NOCASE, totals.device_id
 `;
 
+// Keep the breakdown as one snapshot; maxima taken column by column could
+// combine mutually exclusive counts after a device's local ledger is rebuilt.
+const UPSERT_BREAKDOWN = `
+    INSERT INTO token_sync_breakdowns (device_id, provider, input, output, cache_read, cache_write)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    ON CONFLICT (device_id, provider) DO UPDATE SET
+        input = excluded.input,
+        output = excluded.output,
+        cache_read = excluded.cache_read,
+        cache_write = excluded.cache_write
+    WHERE excluded.input + excluded.output + excluded.cache_read + excluded.cache_write
+        > token_sync_breakdowns.input + token_sync_breakdowns.output
+            + token_sync_breakdowns.cache_read + token_sync_breakdowns.cache_write
+`;
+
+const BREAKDOWNS = `
+    SELECT provider,
+           CAST(SUM(input) AS TEXT) AS input,
+           CAST(SUM(output) AS TEXT) AS output,
+           CAST(SUM(cache_read) AS TEXT) AS cache_read,
+           CAST(SUM(cache_write) AS TEXT) AS cache_write
+    FROM token_sync_breakdowns
+    GROUP BY provider
+`;
+
 function json(body, status = 200) {
     return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 }
@@ -70,14 +96,27 @@ async function readSnapshot(request) {
     return JSON.parse(new TextDecoder().decode(bytes.subarray(0, length)));
 }
 
+function validCount(count) {
+    return Number.isSafeInteger(count) && count >= 0;
+}
+
+function validBreakdown(value, total) {
+    if (value === null || typeof value !== "object") return false;
+    const { input, output, cache_read, cache_write } = value;
+    return [input, output, cache_read, cache_write].every(validCount)
+        && input + output + cache_read + cache_write === total;
+}
+
 function validSnapshot(value) {
     return value !== null && typeof value === "object"
         && typeof value.device_id === "string" && DEVICE_ID.test(value.device_id)
         && (value.device_name === undefined || (typeof value.device_name === "string"
             && /^\P{C}{1,64}$/u.test(value.device_name) && value.device_name.trim().length > 0))
-        && [value.claude, value.codex, value.antigravity].every(
-            (count) => Number.isSafeInteger(count) && count >= 0,
-        );
+        && PROVIDERS.every((provider) => validCount(value[provider]))
+        && (value.breakdown === undefined || (value.breakdown !== null
+            && typeof value.breakdown === "object" && PROVIDERS.every(
+                (provider) => validBreakdown(value.breakdown[provider], value[provider]),
+            )));
 }
 
 export default {
@@ -98,22 +137,38 @@ export default {
         if (!validSnapshot(snapshot)) {
             return json({ error: "invalid_snapshot" }, 400);
         }
-        const { device_id, device_name, claude, codex, antigravity } = snapshot;
+        const { device_id, device_name, claude, codex, antigravity, breakdown } = snapshot;
         try {
             const upsert = env.DB.prepare(UPSERT).bind(device_id, claude, codex, antigravity);
             const totals = env.DB.prepare(TOTALS);
             // Keep old clients' small response and leave any registered name intact.
-            if (device_name === undefined) {
+            if (device_name === undefined && breakdown === undefined) {
                 const [, result] = await env.DB.batch([upsert, totals]);
                 return json(result.results[0]);
             }
-            const [, , result, devices] = await env.DB.batch([
-                upsert,
-                env.DB.prepare(UPSERT_NAME).bind(device_id, device_name.trim()),
-                totals,
-                env.DB.prepare(DEVICES),
-            ]);
-            return json({ ...result.results[0], devices: devices.results });
+            const writes = [upsert];
+            if (device_name !== undefined) {
+                writes.push(env.DB.prepare(UPSERT_NAME).bind(device_id, device_name.trim()));
+            }
+            const reads = [totals, env.DB.prepare(DEVICES)];
+            if (breakdown !== undefined) {
+                for (const provider of PROVIDERS) {
+                    const { input, output, cache_read, cache_write } = breakdown[provider];
+                    writes.push(env.DB.prepare(UPSERT_BREAKDOWN).bind(
+                        device_id, provider, input, output, cache_read, cache_write,
+                    ));
+                }
+                reads.push(env.DB.prepare(BREAKDOWNS));
+            }
+            const results = await env.DB.batch([...writes, ...reads]);
+            const [result, devices, counts] = results.slice(writes.length);
+            const response = { ...result.results[0], devices: devices.results };
+            if (counts) {
+                response.breakdown = Object.fromEntries(counts.results.map(
+                    ({ provider, ...values }) => [provider, values],
+                ));
+            }
+            return json(response);
         } catch {
             return json({ error: "sync_unavailable" }, 503);
         }
