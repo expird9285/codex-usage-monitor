@@ -228,6 +228,40 @@ fn card_height(content: &CardContent) -> f64 {
         + notes * (NOTE_GAP + NOTE_H)
 }
 
+pub fn preview_height(content: &CardContent) -> i32 {
+    (card_height(content) * content.scale).round() as i32
+        + 2 * (SHADOW * content.scale).round() as i32
+}
+
+pub fn paint_preview(dc: HDC, content: &CardContent, area: RECT) {
+    let style = if content.hint.is_some() {
+        LinkStyle::Link
+    } else {
+        LinkStyle::Plain
+    };
+    render(dc, content, style, |source, width, height| unsafe {
+        let left = area.left + (area.right - area.left - width) / 2;
+        let _ = AlphaBlend(
+            dc,
+            left,
+            area.top,
+            width,
+            height,
+            source,
+            0,
+            0,
+            width,
+            height,
+            BLENDFUNCTION {
+                BlendOp: 0,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: 1,
+            },
+        );
+    });
+}
+
 fn cursor_on_link() -> bool {
     let Some(link) = *LINK.lock().unwrap_or_else(|e| e.into_inner()) else {
         return false;

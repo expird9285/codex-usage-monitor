@@ -14,8 +14,16 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 const GITHUB_API_ACCEPT: &str = "application/vnd.github+json";
 const GITHUB_API_VERSION: &str = "2022-11-28";
-const RELEASE_ASSET_NAME: &str = "codex-usage.exe";
-const CHECKSUM_ASSET_NAME: &str = "codex-usage.exe.sha256";
+const RELEASE_ASSET_NAME: &str = if cfg!(target_arch = "aarch64") {
+    "codex-usage-arm64.exe"
+} else {
+    "codex-usage.exe"
+};
+const CHECKSUM_ASSET_NAME: &str = if cfg!(target_arch = "aarch64") {
+    "codex-usage-arm64.exe.sha256"
+} else {
+    "codex-usage.exe.sha256"
+};
 const HELPER_EXE_NAME: &str = "updater-helper.exe";
 const DOWNLOAD_EXE_NAME: &str = "update-download.exe";
 const CREATE_NO_WINDOW: u32 = 0x08000000;

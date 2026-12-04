@@ -319,7 +319,6 @@ pub struct Strings {
     pub text_12_px: &'static str,
     pub text_14_px: &'static str,
     pub text_16_px: &'static str,
-    pub bar_style: &'static str,
     pub bar_continuous: &'static str,
     pub bar_segmented: &'static str,
     pub bar_thickness: &'static str,

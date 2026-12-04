@@ -13,9 +13,6 @@ on:
 permissions:
   contents: write
 
-env:
-  RELEASE_ASSET_NAME: codex-usage.exe
-
 jobs:
   build:
     runs-on: windows-latest
@@ -26,20 +23,28 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build Windows x64 and ARM64 binaries
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --target aarch64-pc-windows-msvc
 
       - name: Prepare release assets
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/codex-usage.exe dist/codex-usage.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/codex-usage.exe dist/codex-usage.exe
+          Copy-Item target/aarch64-pc-windows-msvc/release/codex-usage.exe dist/codex-usage-arm64.exe
           Copy-Item scripts/install.ps1 dist/install.ps1
           Copy-Item scripts/uninstall.ps1 dist/uninstall.ps1
 
-          $hash = (Get-FileHash -Algorithm SHA256 dist/codex-usage.exe).Hash.ToLowerInvariant()
-          "$hash  codex-usage.exe" | Set-Content -Encoding ascii dist/codex-usage.exe.sha256
+          foreach ($name in 'codex-usage.exe', 'codex-usage-arm64.exe') {
+            $hash = (Get-FileHash -Algorithm SHA256 "dist/$name").Hash.ToLowerInvariant()
+            "$hash  $name" | Set-Content -Encoding ascii "dist/$name.sha256"
+          }
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -48,6 +53,9 @@ jobs:
           files: |
             dist/codex-usage.exe
             dist/codex-usage.exe.sha256
+            dist/codex-usage-arm64.exe
+            dist/codex-usage-arm64.exe.sha256
             dist/install.ps1
             dist/uninstall.ps1
           generate_release_notes: true
+          fail_on_unmatched_files: true

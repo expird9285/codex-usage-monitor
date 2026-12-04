@@ -106,7 +106,6 @@ pub(super) const STRINGS: Strings = Strings {
     text_12_px: "12 пикс.",
     text_14_px: "14 пикс.",
     text_16_px: "16 пикс.",
-    bar_style: "Стиль полосы",
     bar_continuous: "Сплошная со скруглением",
     bar_segmented: "Сегментированная",
     bar_thickness: "Толщина полосы",

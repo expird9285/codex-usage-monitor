@@ -67,6 +67,8 @@ struct AppState {
     language_override: Option<LanguageId>,
     language: LanguageId,
     appearance: Appearance,
+    tray_icon_style: TrayIconStyle,
+    popup: PopupSettings,
     quota_display_mode: QuotaDisplayMode,
     settings_theme: SettingsTheme,
     install_channel: InstallChannel,
@@ -209,6 +211,10 @@ const IDM_BAR_RING: u16 = 131;
 const IDM_RING_SMALL: u16 = 132;
 const IDM_RING_MEDIUM: u16 = 133;
 const IDM_RING_LARGE: u16 = 134;
+const IDM_TRAY_RING: u16 = 135;
+const IDM_TRAY_APP_ICON: u16 = 136;
+const IDM_POPUP_RESET_TICKETS: u16 = 137;
+const IDM_POPUP_ALL_TIME_USAGE: u16 = 138;
 
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
@@ -432,7 +438,7 @@ enum BarStyle {
     Dots,
     Battery,
     /// Split ring per provider (top: 5-hour, bottom: weekly) with the
-    /// provider logo inside; details are shown in hover tooltips.
+    /// provider logo inside and a pop-up with quota details.
     #[default]
     Ring,
 }
@@ -506,6 +512,30 @@ enum SettingsTheme {
     System,
     Light,
     Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TrayIconStyle {
+    #[default]
+    UsageRing,
+    AppIcon,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct PopupSettings {
+    reset_tickets: bool,
+    all_time_usage: bool,
+}
+
+impl Default for PopupSettings {
+    fn default() -> Self {
+        Self {
+            reset_tickets: true,
+            all_time_usage: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -644,6 +674,10 @@ struct SettingsFile {
     #[serde(default)]
     appearance: Appearance,
     #[serde(default)]
+    tray_icon_style: TrayIconStyle,
+    #[serde(default)]
+    popup: PopupSettings,
+    #[serde(default)]
     settings_theme: SettingsTheme,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quota_display_mode: Option<QuotaDisplayMode>,
@@ -692,6 +726,8 @@ impl Default for SettingsFile {
             adaptive_refresh: true,
             language: None,
             appearance: Appearance::default(),
+            tray_icon_style: TrayIconStyle::default(),
+            popup: PopupSettings::default(),
             quota_display_mode: Some(QuotaDisplayMode::Remaining),
             settings_theme: SettingsTheme::default(),
             last_update_check_unix: None,
@@ -848,6 +884,8 @@ fn save_state_settings() {
                 .language_override
                 .map(|language| language.code().to_string()),
             appearance: s.appearance,
+            tray_icon_style: s.tray_icon_style,
+            popup: s.popup,
             quota_display_mode: Some(s.quota_display_mode),
             settings_theme: s.settings_theme,
             last_update_check_unix: s.last_update_check_unix,
@@ -1118,21 +1156,29 @@ fn remaining_fraction(section: &crate::models::UsageSection) -> Option<f64> {
         .then(|| ((100.0 - section.percentage) / 100.0).clamp(0.0, 1.0))
 }
 
-fn tray_quota_line(lang: TipLang, weekly: bool, remaining: Option<f64>) -> String {
-    let label = if weekly {
+fn quota_period_label(lang: TipLang, weekly: bool) -> &'static str {
+    if weekly {
         lang.pick("周额度", "주간 한도", "Weekly limit")
     } else {
         lang.pick("5 小时额度", "5시간 한도", "5-hour limit")
-    };
+    }
+}
+
+fn remaining_quota_label(lang: TipLang, percent: i64) -> String {
+    match lang {
+        TipLang::Chinese => format!("剩余 {percent}%"),
+        TipLang::Korean => format!("{percent}% 남음"),
+        TipLang::English => format!("{percent}% left"),
+    }
+}
+
+fn tray_quota_line(lang: TipLang, weekly: bool, remaining: Option<f64>) -> String {
+    let label = quota_period_label(lang, weekly);
     match remaining {
-        Some(r) => {
-            let percent = (r * 100.0).round() as i64;
-            match lang {
-                TipLang::Chinese => format!("{label} · 剩余 {percent}%"),
-                TipLang::Korean => format!("{label} · {percent}% 남음"),
-                TipLang::English => format!("{label} · {percent}% left"),
-            }
-        }
+        Some(r) => format!(
+            "{label} · {}",
+            remaining_quota_label(lang, (r * 100.0).round() as i64)
+        ),
         None => format!(
             "{label} · {}",
             lang.pick("无数据", "데이터 없음", "no data")
@@ -1199,10 +1245,12 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
 ",
                     )
                 },
-                ring: Some(ring.unwrap_or(tray_icon::RingValues {
-                    session: None,
-                    weekly: None,
-                })),
+                ring: (s.tray_icon_style == TrayIconStyle::UsageRing).then_some(ring.unwrap_or(
+                    tray_icon::RingValues {
+                        session: None,
+                        weekly: None,
+                    },
+                )),
             })
         }
         Some(s) => {
@@ -1214,10 +1262,12 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
             };
             Some(tray_icon::TrayIconData {
                 tooltip: tooltip.to_string(),
-                ring: Some(tray_icon::RingValues {
-                    session: None,
-                    weekly: None,
-                }),
+                ring: (s.tray_icon_style == TrayIconStyle::UsageRing).then_some(
+                    tray_icon::RingValues {
+                        session: None,
+                        weekly: None,
+                    },
+                ),
             })
         }
         None => None,
@@ -3070,6 +3120,8 @@ pub fn run() {
                 language_override,
                 language,
                 appearance: settings.appearance,
+                tray_icon_style: settings.tray_icon_style,
+                popup: settings.popup,
                 quota_display_mode: settings.quota_display_mode.unwrap_or_default(),
                 settings_theme: settings.settings_theme,
                 install_channel,
@@ -3442,6 +3494,14 @@ fn cumulative_tooltip_line(lang: TipLang, index: usize) -> Option<String> {
     })
 }
 
+fn combined_token_total(lang: TipLang, index: usize) -> Option<(&'static str, String)> {
+    let tokens = crate::token_sync::combined_total(index)?;
+    Some((
+        lang.pick("设备合计 token", "기기 합산 토큰", "Tokens across devices"),
+        crate::token_ledger::format_tokens(tokens),
+    ))
+}
+
 /// What the hover card shows for one provider ring.
 /// "12/11 07:00" in local time.
 fn month_day_time(at: SystemTime) -> Option<String> {
@@ -3544,21 +3604,12 @@ fn ring_card_content(
         let section = usage.map(|u| if weekly { &u.weekly } else { &u.session });
         let remaining = section.and_then(remaining_fraction);
         let value = match remaining.map(|r| (r * 100.0).round() as i64) {
-            Some(percent) => match lang {
-                TipLang::Chinese => format!("剩余 {percent}%"),
-                TipLang::Korean => format!("{percent}% 남음"),
-                TipLang::English => format!("{percent}% left"),
-            },
+            Some(percent) => remaining_quota_label(lang, percent),
             None => "–".into(),
         };
         let used = section.map_or(0.0, |section| section.percentage);
         rows.push(crate::ring_card::CardRow {
-            label: if weekly {
-                lang.pick("周额度", "주간 한도", "Weekly limit")
-            } else {
-                lang.pick("5 小时额度", "5시간 한도", "5-hour limit")
-            }
-            .into(),
+            label: quota_period_label(lang, weekly).into(),
             value,
             remaining,
             fill: s.appearance.bar_color(WIDGET_PROVIDERS[index], used, dark),
@@ -3567,8 +3618,16 @@ fn ring_card_content(
         });
     }
     let app_names = ["Claude", "Codex", "Antigravity"];
-    let (stats_title, stats) = cumulative_card_stats(lang, index);
-    let extras = reset_ticket_text(lang, index)
+    let (stats_title, stats) = if s.popup.all_time_usage {
+        cumulative_card_stats(lang, index)
+    } else {
+        (None, Vec::new())
+    };
+    let mut extras: Vec<_> = s
+        .popup
+        .reset_tickets
+        .then(|| reset_ticket_text(lang, index))
+        .flatten()
         .map(|(value, detail)| crate::ring_card::CardStat {
             label: reset_ticket_label(lang).into(),
             value,
@@ -3576,6 +3635,15 @@ fn ring_card_content(
         })
         .into_iter()
         .collect();
+    if s.popup.all_time_usage {
+        if let Some((label, value)) = combined_token_total(lang, index) {
+            extras.push(crate::ring_card::CardStat {
+                label: label.into(),
+                value,
+                detail: None,
+            });
+        }
+    }
     crate::ring_card::CardContent {
         provider: WIDGET_PROVIDERS[index],
         title: match index {
@@ -3721,13 +3789,23 @@ This provider did not return quota in the latest update.",
                         text.push_str(&note);
                     }
                 }
-                if let Some(line) = reset_ticket_tooltip_line(lang, id) {
+                if let Some(line) = s
+                    .popup
+                    .reset_tickets
+                    .then(|| reset_ticket_tooltip_line(lang, id))
+                    .flatten()
+                {
                     text.push('\n');
                     text.push_str(&line);
                 }
-                if let Some(line) = cumulative_tooltip_line(lang, id) {
-                    text.push('\n');
-                    text.push_str(&line);
+                if s.popup.all_time_usage {
+                    if let Some(line) = cumulative_tooltip_line(lang, id) {
+                        text.push('\n');
+                        text.push_str(&line);
+                    }
+                    if let Some((label, value)) = combined_token_total(lang, id) {
+                        text.push_str(&format!("\n{label} · {value}"));
+                    }
                 }
                 regions.push((
                     RECT {
@@ -5225,6 +5303,33 @@ unsafe extern "system" fn wnd_proc(
                     render_layered();
                     sync_tray_icons(hwnd);
                 }
+                IDM_TRAY_RING | IDM_TRAY_APP_ICON => {
+                    if let Some(s) = lock_state().as_mut() {
+                        s.tray_icon_style = if id == IDM_TRAY_RING {
+                            TrayIconStyle::UsageRing
+                        } else {
+                            TrayIconStyle::AppIcon
+                        };
+                    }
+                    save_state_settings();
+                    suppress_tray_reposition_for(Duration::from_millis(
+                        TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS,
+                    ));
+                    sync_tray_icons(hwnd);
+                }
+                IDM_POPUP_RESET_TICKETS | IDM_POPUP_ALL_TIME_USAGE => {
+                    if let Some(s) = lock_state().as_mut() {
+                        let setting = if id == IDM_POPUP_RESET_TICKETS {
+                            &mut s.popup.reset_tickets
+                        } else {
+                            &mut s.popup.all_time_usage
+                        };
+                        *setting = !*setting;
+                    }
+                    save_state_settings();
+                    update_quota_tooltips();
+                    update_ring_card();
+                }
                 IDM_THEME_SYSTEM | IDM_THEME_LIGHT | IDM_THEME_DARK => {
                     let theme = match id {
                         IDM_THEME_LIGHT => SettingsTheme::Light,
@@ -6162,6 +6267,27 @@ mod tests {
         let json = serde_json::to_string(&customized).unwrap();
         let restored: SettingsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.appearance, Appearance::translucent_dark_taskbar());
+    }
+
+    #[test]
+    fn display_settings_preserve_legacy_defaults_and_independent_popup_options() {
+        let old: SettingsFile = serde_json::from_str(&test_settings_json("ko")).unwrap();
+        assert_eq!(old.tray_icon_style, TrayIconStyle::UsageRing);
+        assert!(old.popup.reset_tickets);
+        assert!(old.popup.all_time_usage);
+
+        let partial: SettingsFile = serde_json::from_str(
+            r#"{"tray_icon_style":"app_icon","popup":{"reset_tickets":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(partial.tray_icon_style, TrayIconStyle::AppIcon);
+        assert!(!partial.popup.reset_tickets);
+        assert!(partial.popup.all_time_usage);
+
+        let saved = serde_json::to_string(&partial).unwrap();
+        let restored: SettingsFile = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.tray_icon_style, partial.tray_icon_style);
+        assert_eq!(restored.popup, partial.popup);
     }
 
     #[test]

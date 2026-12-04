@@ -65,7 +65,7 @@ Every result has the same keys.
     values are from the last successful reading.
   - `unavailable`: no successful reading since the app started. `error_category` says
     why, if a refresh has failed.
-  - `disabled`: the provider is not selected under **Settings → Usage → Monitored services**. No values are reported.
+  - `disabled`: the provider is not selected under **Settings → Services → Monitored services**. No values are reported.
 - `five_hour` and `weekly`: `null` when there is no value. Percentages are not rounded.
   `resets_at` is a Unix time in seconds, or `null` when the provider gave none.
 - `expired_windows`: windows whose reset time has passed since the reading. Their old

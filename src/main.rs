@@ -23,6 +23,7 @@ mod ring_icon;
 mod settings_store;
 mod theme;
 mod token_ledger;
+mod token_sync;
 mod tray_icon;
 mod updater;
 mod window;
@@ -61,8 +62,8 @@ fn main() {
     if diagnose_enabled {
         diagnose::log("entering window::run");
     }
-    // No window takes text input. Without this, focusing Settings loads the
-    // user's input method (often with Direct2D and ~10 threads) for good.
+    // The sync fields accept an HTTPS address and ASCII token. Keep the IME
+    // disabled so opening Settings does not load it for the lifetime of the app.
     unsafe {
         let _ = windows::Win32::UI::Input::Ime::ImmDisableIME(u32::MAX);
     }

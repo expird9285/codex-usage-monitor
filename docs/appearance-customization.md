@@ -1,6 +1,6 @@
 # Appearance customization
 
-Open **Settings → Appearance** (Simplified Chinese: **设置 → 外观**) to customize the taskbar widget with a live preview at the top of the page. Every change applies and saves immediately.
+Open **Settings → Taskbar** (**设置 → 任务栏** in Simplified Chinese) to customize the taskbar widget with a live preview at the top of the page. Every change applies and saves immediately.
 
 ![Codex Usage Appearance settings page with live preview](../.github/settings-appearance.png)
 
@@ -9,13 +9,20 @@ Open **Settings → Appearance** (Simplified Chinese: **设置 → 外观**) to 
 | Setting | Options | Default | Notes |
 | --- | --- | --- | --- |
 | **Background style** (`palette`) | `system`, `high_contrast_dark`, `high_contrast_light` | `system` | High-contrast modes add a solid backdrop and bold typography for readability on translucent taskbars. |
-| **Bar style** (`bar_style`) | `continuous`, `segmented`, `dots`, `battery` | `continuous` | Continuous rounded bar, segmented bar, dot indicators, or battery icon bar. |
+| **Widget style** (`bar_style`) | `ring`, `continuous`, `segmented`, `dots`, `battery` | `ring` | Each ring shows the remaining quota for one service. |
+| **Ring size** (`ring_size`) | `small`, `medium`, `large` | `medium` | Applies to the ring widget. |
 | **Bar thickness** (`bar_thickness`) | `thin`, `medium`, `thick` | `medium` | Logical bar heights of `4 px`, `7 px`, and `10 px` (capped to fit each row). |
 | **Text size** (`font_size`) | `"12"`, `"14"`, `"16"` | `"12"` | Steps down automatically (`16` → `14` → `12`) when the selected taskbar height cannot fit both rows cleanly. |
 | **Show provider logos** (`hide_provider_logos`) | On / Off | On | Controls whether the Claude, OpenAI, and Antigravity marks are shown before each service column. |
 | **Show quota period labels** (`hide_period_labels`) | On / Off | On | Controls whether the `5h` / `7d` period labels are shown on the left edge of the widget. |
 | **Percentage position** (`percent_inside_battery`) | Outside battery / Inside battery | Outside battery | Applies only when **Bar style** is set to **Battery**; placing percentages inside the battery significantly narrows multi-service layouts. |
 | **Reset time display** (`reset_time_display`) | `countdown`, `clock` | `countdown` | **Countdown** shows compact durations (`4h`, `6d`, `45s`); **Reset time** shows local clock timestamps (`20:04`, cross-day `11/23 00:30`, weekly `11/28`). Hovering a column always shows the full `YYYY-MM-DD HH:MM` timestamp. |
+
+## Pop-up and notification area
+
+Use **Settings → Pop-up** to choose whether the widget’s ring card and bar tooltips show reset tickets or all-time token usage with estimated API cost. In **Settings → Notification area**, choose the usage ring or the app icon.
+
+Both pop-up details are enabled by default. Their preferences are stored under `popup`, and the tray icon choice is stored in `tray_icon_style`.
 
 ## Color options
 
@@ -40,7 +47,7 @@ When displaying Codex, Claude Code, and Antigravity together, combine **Battery*
 
 ## Persistence & legacy migration
 
-All options are stored under the `appearance` object in `%APPDATA%\CodexUsage\settings.json`. Older settings migrate automatically without losing unrelated preferences:
+Widget appearance options are stored under the `appearance` object in `%APPDATA%\CodexUsage\settings.json`. Older settings migrate automatically without losing unrelated preferences:
 
 - `bar_style: "classic_segmented"` maps to `"segmented"`.
 - `bar_thickness: "standard"` maps to `"medium"`, and `"slim"` maps to `"thin"`.
