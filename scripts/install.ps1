@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repository = 'upstream-ray/codex-usage-monitor'
+$Repository = 'expird9285/codex-usage-monitor'
 $InstallDirectory = Join-Path $env:LOCALAPPDATA 'Programs\CodexUsage'
 $TargetPath = Join-Path $InstallDirectory 'codex-usage.exe'
 $InstalledUninstaller = Join-Path $InstallDirectory 'uninstall.ps1'
@@ -117,10 +117,13 @@ try {
         }
 
         $Release = Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'CodexUsage-Installer' } -Uri $ApiUrl
-        $ExecutableUrl = Get-ReleaseAsset -Release $Release -Name 'codex-usage.exe'
-        $ChecksumUrl = Get-ReleaseAsset -Release $Release -Name 'codex-usage.exe.sha256'
+        $HasArm64Asset = $Release.assets.name -contains 'codex-usage-arm64.exe'
+        $IsArm64 = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64'
+        $AssetName = if ($IsArm64 -and $HasArm64Asset) { 'codex-usage-arm64.exe' } else { 'codex-usage.exe' }
+        $ExecutableUrl = Get-ReleaseAsset -Release $Release -Name $AssetName
+        $ChecksumUrl = Get-ReleaseAsset -Release $Release -Name "$AssetName.sha256"
         $UninstallerUrl = Get-ReleaseAsset -Release $Release -Name 'uninstall.ps1'
-        $ChecksumPath = Join-Path $TempDirectory 'codex-usage.exe.sha256'
+        $ChecksumPath = Join-Path $TempDirectory "$AssetName.sha256"
 
         Invoke-ReleaseDownload -Url $ExecutableUrl -Destination $StagedExecutable
         Invoke-ReleaseDownload -Url $ChecksumUrl -Destination $ChecksumPath

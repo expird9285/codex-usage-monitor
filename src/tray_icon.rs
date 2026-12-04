@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 
 use crate::native_interop::WM_APP_TRAY;
-pub use crate::ring_icon::RingValues;
 use crate::ring_icon;
+pub use crate::ring_icon::RingValues;
 
 const APP_TRAY_ICON_ID: u32 = 1;
 const LEGACY_CODEX_TRAY_ICON_ID: u32 = 2;

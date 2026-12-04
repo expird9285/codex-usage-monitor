@@ -1,6 +1,6 @@
 ![Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/github/v/release/upstream-ray/codex-usage-monitor)](https://github.com/upstream-ray/codex-usage-monitor/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/expird9285/codex-usage-monitor)](https://github.com/expird9285/codex-usage-monitor/releases/latest)
 
 [English](README.md) | **简体中文**
 
@@ -14,7 +14,7 @@ Codex Usage 是一款轻量的 Windows 原生任务栏额度监控小组件，�
 
 ![Windows 深色任务栏上的 Codex Usage 组件，同时显示 Claude Code、OpenAI Codex 和 Google Antigravity 的 5 小时与每周连续圆角进度条及倒计时](.github/taskbar-preview.png)
 
-**[下载最新版本](https://github.com/upstream-ray/codex-usage-monitor/releases/latest)** · **[安装与托管策略](docs/installation.md)** · **[外观自定义指南](docs/appearance-customization.md)** · **[本地 MCP 配置](docs/mcp.md)** · **[故障排查](docs/troubleshooting.md)**
+**[下载最新版本](https://github.com/expird9285/codex-usage-monitor/releases/latest)** · **[安装与托管策略](docs/installation.md)** · **[外观自定义指南](docs/appearance-customization.md)** · **[本地 MCP 配置](docs/mcp.md)** · **[故障排查](docs/troubleshooting.md)**
 
 ---
 
@@ -37,7 +37,7 @@ Codex Usage 是一款轻量的 Windows 原生任务栏额度监控小组件，�
 
 ### 1. 按用户安装（推荐）
 
-从[最新发布页](https://github.com/upstream-ray/codex-usage-monitor/releases/latest)下载 `install.ps1`，在 PowerShell 中运行（无需管理员权限）：
+从[最新发布页](https://github.com/expird9285/codex-usage-monitor/releases/latest)下载 `install.ps1`，在 PowerShell 中运行（无需管理员权限）：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
@@ -47,7 +47,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 ### 2. 便携运行
 
-也可以从同一[发布页](https://github.com/upstream-ray/codex-usage-monitor/releases/latest)直接下载 `codex-usage.exe`，放在任意当前用户可写的目录中运行。便携版与安装版共用 `%APPDATA%\CodexUsage\settings.json`，同样支持应用内自更新。
+也可以从同一[发布页](https://github.com/expird9285/codex-usage-monitor/releases/latest)直接下载适用于 Windows x64 的 `codex-usage.exe` 或适用于 Windows ARM64 的 `codex-usage-arm64.exe`，放在任意当前用户可写的目录中运行。便携版与安装版共用 `%APPDATA%\CodexUsage\settings.json`，同样支持应用内自更新。
 
 ### 3. 首次配置
 

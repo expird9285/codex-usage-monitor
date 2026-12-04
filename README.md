@@ -1,6 +1,6 @@
 ![Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/github/v/release/upstream-ray/codex-usage-monitor)](https://github.com/upstream-ray/codex-usage-monitor/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/expird9285/codex-usage-monitor)](https://github.com/expird9285/codex-usage-monitor/releases/latest)
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -14,7 +14,7 @@ Built in Rust with native Win32 APIs (~1.2 MB single executable, no Electron or 
 
 ![Codex Usage taskbar widget displaying Claude Code, OpenAI Codex, and Google Antigravity 5-hour and weekly quota bars with countdown timers on a dark Windows taskbar](.github/taskbar-preview.png)
 
-**[Download latest release](https://github.com/upstream-ray/codex-usage-monitor/releases/latest)** · **[Installation & policy](docs/installation.md)** · **[Appearance guide](docs/appearance-customization.md)** · **[Local MCP setup](docs/mcp.md)** · **[Troubleshooting](docs/troubleshooting.md)**
+**[Download latest release](https://github.com/expird9285/codex-usage-monitor/releases/latest)** · **[Installation & policy](docs/installation.md)** · **[Appearance guide](docs/appearance-customization.md)** · **[Local MCP setup](docs/mcp.md)** · **[Troubleshooting](docs/troubleshooting.md)**
 
 ---
 
@@ -37,7 +37,7 @@ Unreported windows display `--` and an empty bar rather than a false `100%`. Mis
 
 ### 1. Per-User Install (Recommended)
 
-Download `install.ps1` from the [latest release](https://github.com/upstream-ray/codex-usage-monitor/releases/latest), then run it in PowerShell (no administrator privileges required):
+Download `install.ps1` from the [latest release](https://github.com/expird9285/codex-usage-monitor/releases/latest), then run it in PowerShell (no administrator privileges required):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
@@ -47,7 +47,7 @@ The installer verifies the release SHA-256 checksum, installs to `%LOCALAPPDATA%
 
 ### 2. Portable Run
 
-Download `codex-usage.exe` from the same [release page](https://github.com/upstream-ray/codex-usage-monitor/releases/latest) and run it from any user-writable folder. Portable copies share the same `%APPDATA%\CodexUsage\settings.json` file and support in-app self-updates.
+Download `codex-usage.exe` for Windows x64 or `codex-usage-arm64.exe` for Windows ARM64 from the same [release page](https://github.com/expird9285/codex-usage-monitor/releases/latest) and run it from any user-writable folder. Portable copies share the same `%APPDATA%\CodexUsage\settings.json` file and support in-app self-updates.
 
 ### 3. First Setup
 

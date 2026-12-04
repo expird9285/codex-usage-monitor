@@ -350,7 +350,9 @@ fn claude_line(ledger: &mut Ledger, line: &[u8]) -> bool {
     if !contains(line, b"\"usage\"") {
         return false;
     }
-    let Some(value) = parse(line) else { return false };
+    let Some(value) = parse(line) else {
+        return false;
+    };
     let Some(message) = value.get("message") else {
         return false;
     };
@@ -399,7 +401,9 @@ fn codex_line(ledger: &mut Ledger, path: &Path, state: &mut FileState, line: &[u
     if !is_context && !contains(line, b"\"token_count\"") {
         return false;
     }
-    let Some(value) = parse(line) else { return false };
+    let Some(value) = parse(line) else {
+        return false;
+    };
     let payload = value.get("payload").unwrap_or(&Value::Null);
     if is_context {
         if let Some(model) = payload.get("model").and_then(Value::as_str) {
@@ -446,7 +450,9 @@ fn antigravity_line(ledger: &mut Ledger, conversation: &str, line: &[u8]) -> boo
     if !contains(line, b"\"input_tokens\"") {
         return false;
     }
-    let Some(value) = parse(line) else { return false };
+    let Some(value) = parse(line) else {
+        return false;
+    };
     let Some(step) = value.get("step_index").and_then(Value::as_u64) else {
         return false;
     };
@@ -712,11 +718,23 @@ mod tests {
         for (name, totals) in ["claude", "codex", "antigravity"].iter().zip(summary.tools) {
             println!(
                 "{name}: input={} output={} cache_write={} cache_read={} total={} cost=${:.2}",
-                totals.input, totals.output, totals.cache_write, totals.cache_read, totals.total(), totals.cost_usd
+                totals.input,
+                totals.output,
+                totals.cache_write,
+                totals.cache_read,
+                totals.total(),
+                totals.cost_usd
             );
         }
-        println!("since={:?} entries={} files={} first_scan={elapsed:?} rescan_changed={again}",
-            summary.since, ledger.entries.len(), ledger.files.len());
-        println!("ledger_bytes={}", serde_json::to_vec(&ledger).unwrap().len());
+        println!(
+            "since={:?} entries={} files={} first_scan={elapsed:?} rescan_changed={again}",
+            summary.since,
+            ledger.entries.len(),
+            ledger.files.len()
+        );
+        println!(
+            "ledger_bytes={}",
+            serde_json::to_vec(&ledger).unwrap().len()
+        );
     }
 }

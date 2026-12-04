@@ -799,11 +799,13 @@ fn load_settings() -> SettingsFile {
         let language = localization::resolve_language(
             settings.language.as_deref().and_then(LanguageId::from_code),
         );
-        settings.quota_display_mode = Some(if matches!(language, LanguageId::SimplifiedChinese | LanguageId::Korean) {
-            QuotaDisplayMode::Remaining
-        } else {
-            QuotaDisplayMode::Used
-        });
+        settings.quota_display_mode = Some(
+            if matches!(language, LanguageId::SimplifiedChinese | LanguageId::Korean) {
+                QuotaDisplayMode::Remaining
+            } else {
+                QuotaDisplayMode::Used
+            },
+        );
     }
     crate::privacy::set_preferences(crate::privacy::Preferences {
         passive_monitoring: settings.passive_monitoring,
@@ -1177,7 +1179,10 @@ fn tray_quota_line(lang: TipLang, weekly: bool, remaining: Option<f64>) -> Strin
             "{label} · {}",
             remaining_quota_label(lang, (r * 100.0).round() as i64)
         ),
-        None => format!("{label} · {}", lang.pick("无数据", "데이터 없음", "no data")),
+        None => format!(
+            "{label} · {}",
+            lang.pick("无数据", "데이터 없음", "no data")
+        ),
     }
 }
 
@@ -1191,7 +1196,11 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
             let data = s.data.as_ref();
             // Codex first: it is the service this build is primarily for.
             let services = [
-                (s.show_codex, strings.codex_model, data.and_then(|d| d.codex.as_ref())),
+                (
+                    s.show_codex,
+                    strings.codex_model,
+                    data.and_then(|d| d.codex.as_ref()),
+                ),
                 (
                     s.show_claude_code,
                     strings.claude_code_model,
@@ -1219,8 +1228,10 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
                     tray_quota_line(lang, true, weekly)
                 );
                 blocks.push(if visible.len() > 1 {
-                    format!("{name}
-{lines}")
+                    format!(
+                        "{name}
+{lines}"
+                    )
                 } else {
                     lines
                 });
@@ -1229,8 +1240,10 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
                 tooltip: if blocks.is_empty() {
                     strings.window_title.to_string()
                 } else {
-                    blocks.join("
-")
+                    blocks.join(
+                        "
+",
+                    )
                 },
                 ring: (s.tray_icon_style == TrayIconStyle::UsageRing).then_some(ring.unwrap_or(
                     tray_icon::RingValues {
@@ -2602,7 +2615,8 @@ fn step_ring_animation(hwnd: HWND) {
                 Some(RingTarget::Half(i, _)) if i == index => -1.0,
                 _ => 0.0,
             };
-            let (x, v) = step_ring_spring(hover.split[index], hover.split_velocity[index], goal, dt);
+            let (x, v) =
+                step_ring_spring(hover.split[index], hover.split_velocity[index], goal, dt);
             let done = (goal - x).abs() < 0.0015 && v.abs() < 0.00005;
             hover.split[index] = if done { goal } else { x };
             hover.split_velocity[index] = if done { 0.0 } else { v };
@@ -2611,7 +2625,11 @@ fn step_ring_animation(hwnd: HWND) {
 
         let step = dt / RING_ANIM_MS;
         for (index, grow) in hover.icon_grow.iter_mut().enumerate() {
-            let goal = if target == Some(RingTarget::Icon(index)) { 1.0 } else { 0.0 };
+            let goal = if target == Some(RingTarget::Icon(index)) {
+                1.0
+            } else {
+                0.0
+            };
             *grow = if *grow < goal {
                 (*grow + step).min(goal)
             } else {
@@ -3318,11 +3336,17 @@ fn ring_card_reset_line(
     now: SystemTime,
 ) -> String {
     let Some(section) = section.filter(|section| section.has_reading()) else {
-        return lang.pick("暂无数据", "아직 데이터가 없습니다", "No data yet").into();
+        return lang
+            .pick("暂无数据", "아직 데이터가 없습니다", "No data yet")
+            .into();
     };
     let Some(reset) = section.resets_at.filter(|&t| t > now) else {
         return lang
-            .pick("暂无重置时间", "초기화 시각 정보 없음", "No reset time reported")
+            .pick(
+                "暂无重置时间",
+                "초기화 시각 정보 없음",
+                "No reset time reported",
+            )
             .into();
     };
     let secs = reset.duration_since(now).map_or(0, |d| d.as_secs());
@@ -3384,7 +3408,11 @@ fn cumulative_card_stats(
         None => heading.to_string(),
     };
     if totals.total() == 0 {
-        let none = lang.pick("此电脑上没有记录", "이 PC에 기록 없음", "No logs on this PC");
+        let none = lang.pick(
+            "此电脑上没有记录",
+            "이 PC에 기록 없음",
+            "No logs on this PC",
+        );
         return (Some(format!("{title} · {none}")), Vec::new());
     }
     let (input, output, read, write) = (
@@ -3396,7 +3424,9 @@ fn cumulative_card_stats(
     let mut stats = Vec::new();
     if index == 0 {
         stats.push(CardStat {
-            label: lang.pick("普通 token", "일반 토큰", "Regular tokens").into(),
+            label: lang
+                .pick("普通 token", "일반 토큰", "Regular tokens")
+                .into(),
             value: format_tokens(totals.input + totals.output),
             detail: Some(format!(
                 "{input} {} · {output} {}",
@@ -3427,7 +3457,9 @@ fn cumulative_card_stats(
         });
     }
     stats.push(CardStat {
-        label: lang.pick("按 API 价格估算", "API 환산 비용", "At API prices").into(),
+        label: lang
+            .pick("按 API 价格估算", "API 환산 비용", "At API prices")
+            .into(),
         value: format!("≈ {}", format_usd(totals.cost_usd)),
         detail: None,
     });
@@ -4187,18 +4219,10 @@ fn poll_error_display_label(error: poller::PollError, language: LanguageId) -> &
         poller::PollError::AuthRequired
         | poller::PollError::NoCredentials
         | poller::PollError::TokenExpired => "!",
-        poller::PollError::NetworkUnavailable => {
-            language.tip_lang().pick("网络", "NET", "NET")
-        }
-        poller::PollError::RateLimited(_) => {
-            language.tip_lang().pick("限流", "429", "429")
-        }
-        poller::PollError::ServerError => {
-            language.tip_lang().pick("服务", "5XX", "5XX")
-        }
-        poller::PollError::RequestFailed => {
-            language.tip_lang().pick("错误", "오류", "ERR")
-        }
+        poller::PollError::NetworkUnavailable => language.tip_lang().pick("网络", "NET", "NET"),
+        poller::PollError::RateLimited(_) => language.tip_lang().pick("限流", "429", "429"),
+        poller::PollError::ServerError => language.tip_lang().pick("服务", "5XX", "5XX"),
+        poller::PollError::RequestFailed => language.tip_lang().pick("错误", "오류", "ERR"),
     }
 }
 
@@ -4892,7 +4916,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             // The first click of a double-click already opened the app.
-            if matches!(ring_target_from_lparam(hwnd, lparam), Some(RingTarget::Icon(_))) {
+            if matches!(
+                ring_target_from_lparam(hwnd, lparam),
+                Some(RingTarget::Icon(_))
+            ) {
                 return LRESULT(0);
             }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -6029,7 +6056,10 @@ mod tests {
         }
         // A firm spring: a few percent past the goal, never a wobble.
         assert!(peak > 1.01 && peak < 1.06, "peak {peak}");
-        assert!(settled_at.is_some_and(|ms| ms < 600), "settled at {settled_at:?}");
+        assert!(
+            settled_at.is_some_and(|ms| ms < 600),
+            "settled at {settled_at:?}"
+        );
     }
 
     #[test]

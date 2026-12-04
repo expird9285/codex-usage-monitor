@@ -179,9 +179,11 @@ impl History {
 마지막 업데이트: {time} ({age}분 전)
 현재 새로 고침 간격: {cadence}"
             ),
-            format!("Numbers indicate quota used.
+            format!(
+                "Numbers indicate quota used.
 Last successful update: {time} ({age} min ago)
-Current refresh interval: {cadence}."),
+Current refresh interval: {cadence}."
+            ),
         );
         if !last_poll_ok {
             result.push_str(lang.pick(
@@ -326,7 +328,12 @@ mod tests {
     fn retry_tooltip_reports_seconds_instead_of_zero_minutes() {
         let mut history = History::default();
         history.record_success(SystemTime::now(), 60_000);
-        let text = history.description(SystemTime::now(), crate::localization::TipLang::Chinese, false, 30_000);
+        let text = history.description(
+            SystemTime::now(),
+            crate::localization::TipLang::Chinese,
+            false,
+            30_000,
+        );
         assert!(text.contains("30 秒"));
         assert!(!text.contains("0 分钟。"));
     }
