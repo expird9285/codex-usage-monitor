@@ -30,6 +30,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CREATE_NEW_CONSOLE: u32 = 0x00000010;
 // Keep this aligned with the package identifier used in winget-pkgs.
 const WINGET_PACKAGE_ID: &str = "Ray.CodexUsage";
+const WINGET_REPOSITORY: (&str, &str) = ("upstream-ray", "codex-usage-monitor");
 const UPDATES_DISABLED: &str = "Updates are disabled in Privacy settings. Use your organization's approved installation process.";
 
 fn require_updates_enabled() -> Result<(), String> {
@@ -114,7 +115,11 @@ pub fn handle_cli_mode(args: &[String]) -> Option<i32> {
 
 pub fn current_install_channel() -> InstallChannel {
     match std::env::current_exe() {
-        Ok(path) if is_winget_install_path(&path) => InstallChannel::Winget,
+        Ok(path)
+            if github_repo().ok() == Some(WINGET_REPOSITORY) && is_winget_install_path(&path) =>
+        {
+            InstallChannel::Winget
+        }
         _ => InstallChannel::Portable,
     }
 }
@@ -685,6 +690,19 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn fork_updates_use_the_users_release_assets() {
+        assert_eq!(
+            github_repo().unwrap(),
+            ("expird9285", "codex-usage-monitor")
+        );
+        assert_ne!(github_repo().unwrap(), WINGET_REPOSITORY);
+        assert_eq!(CHECKSUM_ASSET_NAME, format!("{RELEASE_ASSET_NAME}.sha256"));
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(RELEASE_ASSET_NAME, "codex-usage-arm64.exe");
+        }
+    }
 
     fn test_directory(name: &str) -> PathBuf {
         let unique = SystemTime::now()

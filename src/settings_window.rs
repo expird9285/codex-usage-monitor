@@ -120,6 +120,7 @@ enum Action {
     Group(Option<String>),
     ConfigureTokenSync,
     SetTokenSync(bool),
+    SetTokenSyncInterval(crate::token_sync::SyncInterval),
     SyncNow,
 }
 
@@ -685,7 +686,7 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
 }
 
 fn sync_rows(lang: TipLang, view: crate::token_sync::View) -> Vec<Row> {
-    use crate::token_sync::Status;
+    use crate::token_sync::{Status, SyncInterval};
     let configured = view.status != Status::Unconfigured;
     let enabled = configured && view.status != Status::Disabled;
     let status = match view.status {
@@ -745,6 +746,32 @@ fn sync_rows(lang: TipLang, view: crate::token_sync::View) -> Vec<Row> {
                 },
             ],
         ),
+        Row::Choice {
+            label: lang
+                .pick("自动同步间隔", "자동 동기화 간격", "Auto-sync interval")
+                .into(),
+            items: SyncInterval::ALL
+                .into_iter()
+                .map(|interval| OptionItem {
+                    label: match interval {
+                        SyncInterval::OneMinute => lang.pick("1 分钟", "1분", "1 minute"),
+                        SyncInterval::FiveMinutes => lang.pick("5 分钟", "5분", "5 minutes"),
+                        SyncInterval::TenMinutes => lang.pick("10 分钟", "10분", "10 minutes"),
+                        SyncInterval::ThirtyMinutes => lang.pick("30 分钟", "30분", "30 minutes"),
+                        SyncInterval::OneHour => lang.pick("1 小时", "1시간", "1 hour"),
+                    }
+                    .into(),
+                    action: Some(Action::SetTokenSyncInterval(interval)),
+                    swatch: None,
+                })
+                .collect(),
+            selected: SyncInterval::ALL
+                .iter()
+                .position(|interval| *interval == view.interval)
+                .unwrap_or_default(),
+            enabled: configured,
+            hint: None,
+        },
         section(lang.pick("已连接设备", "연결된 기기", "Connected devices")),
     ];
     if view.devices.is_empty() {
@@ -771,6 +798,16 @@ fn sync_rows(lang: TipLang, view: crate::token_sync::View) -> Vec<Row> {
         ));
     }
     result
+}
+
+fn report_sync_setting_error(hwnd: HWND, result: Result<(), crate::token_sync::SettingsError>) {
+    if let Err(error) = result {
+        let lang = with_panel(|panel| panel.language)
+            .flatten()
+            .unwrap_or(LanguageId::English)
+            .tip_lang();
+        token_sync_dialog::show_error(hwnd, lang, error);
+    }
 }
 
 fn taskbar_rows(s: &AppState) -> Vec<Row> {
@@ -1110,9 +1147,9 @@ fn popup_rows(s: &AppState) -> Vec<Row> {
             IDM_POPUP_ALL_TIME_USAGE,
             s.popup.all_time_usage,
         ).hint(info(lang.pick(
-            "根据此电脑上的记录显示 token 数和估算 API 费用。",
-            "이 PC의 기록을 바탕으로 토큰 수와 API 환산 비용을 표시합니다.",
-            "Show token totals and estimated API cost from logs on this PC.",
+            "显示累计 token 和本机的估算 API 费用。开启同步后显示设备合计。",
+            "누적 토큰과 이 PC의 API 환산 비용을 표시합니다. 동기화하면 기기 합계가 표시됩니다.",
+            "Show cumulative tokens and estimated API cost for this PC. Sync combines tokens across devices.",
         ))),
     ];
     let sample = appearance_preview::PopupSample::from_state(s);
@@ -5363,13 +5400,10 @@ unsafe extern "system" fn settings_proc(
                         }
                     }
                     Some(Action::SetTokenSync(enabled)) => {
-                        if let Err(error) = crate::token_sync::set_enabled(enabled) {
-                            let lang = with_panel(|panel| panel.language)
-                                .flatten()
-                                .unwrap_or(LanguageId::English)
-                                .tip_lang();
-                            token_sync_dialog::show_error(hwnd, lang, error);
-                        }
+                        report_sync_setting_error(hwnd, crate::token_sync::set_enabled(enabled))
+                    }
+                    Some(Action::SetTokenSyncInterval(interval)) => {
+                        report_sync_setting_error(hwnd, crate::token_sync::set_interval(interval))
                     }
                     Some(Action::SyncNow) => crate::token_sync::request_sync(),
                     None => {}

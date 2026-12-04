@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -18,6 +18,37 @@ use crate::token_ledger::{Summary, Totals};
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
 const ENDPOINT_PATH: &str = "/v1/token-totals";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncInterval {
+    OneMinute,
+    #[default]
+    FiveMinutes,
+    TenMinutes,
+    ThirtyMinutes,
+    OneHour,
+}
+
+impl SyncInterval {
+    pub const ALL: [Self; 5] = [
+        Self::OneMinute,
+        Self::FiveMinutes,
+        Self::TenMinutes,
+        Self::ThirtyMinutes,
+        Self::OneHour,
+    ];
+
+    fn duration(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::OneMinute => 60,
+            Self::FiveMinutes => 300,
+            Self::TenMinutes => 600,
+            Self::ThirtyMinutes => 1800,
+            Self::OneHour => 3600,
+        })
+    }
+}
+
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Config {
     endpoint: String,
@@ -25,6 +56,8 @@ struct Config {
     device_id: String,
     #[serde(default = "enabled_by_default")]
     enabled: bool,
+    #[serde(default)]
+    interval: SyncInterval,
 }
 
 fn enabled_by_default() -> bool {
@@ -54,6 +87,13 @@ impl Config {
         endpoint_url(&self.endpoint).is_some()
             && valid_identifier(&self.token, 32, 128)
             && valid_identifier(&self.device_id, 1, 64)
+    }
+
+    fn same_connection(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint
+            && self.token == other.token
+            && self.device_id == other.device_id
+            && self.enabled == other.enabled
     }
 }
 
@@ -118,11 +158,14 @@ pub fn save_settings(endpoint: &str, token: &str) -> Result<(), SettingsError> {
                 .to_u128()
         ),
     };
-    save(Config {
+    save_connection(Config {
         endpoint: endpoint.into(),
         token: token.into(),
         device_id,
         enabled: true,
+        interval: previous
+            .as_ref()
+            .map_or(SyncInterval::default(), |config| config.interval),
     })
 }
 
@@ -131,22 +174,44 @@ pub fn set_enabled(enabled: bool) -> Result<(), SettingsError> {
         .filter(Config::valid)
         .ok_or(SettingsError::Storage)?;
     config.enabled = enabled;
-    save(config)
+    save_connection(config)
 }
 
-fn save(config: Config) -> Result<(), SettingsError> {
+pub fn set_interval(interval: SyncInterval) -> Result<(), SettingsError> {
+    let mut config = Config::load()
+        .filter(Config::valid)
+        .ok_or(SettingsError::Storage)?;
+    if config.interval == interval {
+        return Ok(());
+    }
+    config.interval = interval;
+    write_config(config)?;
+    let mut state = state();
+    state.interval = interval;
+    state.revision = state.revision.wrapping_add(1);
+    CHANGED.notify_one();
+    Ok(())
+}
+
+fn write_config(config: Config) -> Result<(), SettingsError> {
     let path = config_path().ok_or(SettingsError::Storage)?;
+    crate::settings_store::save(&path, || Some(config)).map_err(|error| {
+        crate::diagnose::log_error("token sync: unable to save settings", error);
+        SettingsError::Storage
+    })
+}
+
+fn save_connection(config: Config) -> Result<(), SettingsError> {
     let status = if config.enabled {
         Status::Syncing
     } else {
         Status::Disabled
     };
-    crate::settings_store::save(&path, || Some(config)).map_err(|error| {
-        crate::diagnose::log_error("token sync: unable to save settings", error);
-        SettingsError::Storage
-    })?;
+    let interval = config.interval;
+    write_config(config)?;
     let mut state = state();
     state.status = status;
+    state.interval = interval;
     state.result = None;
     state.revision = state.revision.wrapping_add(1);
     CHANGED.notify_one();
@@ -203,12 +268,12 @@ impl<T> ByProvider<T> {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct TokenCounts<T> {
-    input: T,
-    output: T,
-    cache_read: T,
-    cache_write: T,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TokenCounts<T> {
+    pub input: T,
+    pub output: T,
+    pub cache_read: T,
+    pub cache_write: T,
 }
 
 impl From<Totals> for TokenCounts<u64> {
@@ -224,22 +289,35 @@ impl From<Totals> for TokenCounts<u64> {
 
 impl TokenCounts<String> {
     fn summarize(self, total: u64) -> Option<Breakdown> {
-        let regular = self
-            .input
-            .parse::<u64>()
-            .ok()?
-            .checked_add(self.output.parse().ok()?)?;
-        let cache = self
-            .cache_read
-            .parse::<u64>()
-            .ok()?
-            .checked_add(self.cache_write.parse().ok()?)?;
-        let unclassified = total.checked_sub(regular.checked_add(cache)?)?;
+        let counts = TokenCounts {
+            input: self.input.parse::<u64>().ok()?,
+            output: self.output.parse().ok()?,
+            cache_read: self.cache_read.parse().ok()?,
+            cache_write: self.cache_write.parse().ok()?,
+        };
+        let classified = [
+            counts.input,
+            counts.output,
+            counts.cache_read,
+            counts.cache_write,
+        ]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)?;
+        let unclassified = total.checked_sub(classified)?;
         Some(Breakdown {
-            regular,
-            cache,
+            counts,
             unclassified,
         })
+    }
+}
+
+impl TokenCounts<u64> {
+    pub fn regular(self) -> u64 {
+        self.input + self.output
+    }
+
+    pub fn cache(self) -> u64 {
+        self.cache_read + self.cache_write
     }
 }
 
@@ -267,8 +345,7 @@ struct SyncResult {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Breakdown {
-    pub regular: u64,
-    pub cache: u64,
+    pub counts: TokenCounts<u64>,
     pub unclassified: u64,
 }
 
@@ -290,18 +367,21 @@ pub enum Status {
 
 pub struct View {
     pub status: Status,
+    pub interval: SyncInterval,
     pub devices: Vec<(String, bool)>,
 }
 
 struct State {
     revision: u64,
     status: Status,
+    interval: SyncInterval,
     result: Option<SyncResult>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     revision: 0,
     status: Status::Unconfigured,
+    interval: SyncInterval::FiveMinutes,
     result: None,
 });
 static CHANGED: Condvar = Condvar::new();
@@ -322,6 +402,7 @@ pub fn view() -> View {
     devices.sort_by_key(|(_, current)| !*current);
     View {
         status: state.status,
+        interval: state.interval,
         devices,
     }
 }
@@ -343,12 +424,15 @@ pub fn combined_usage(provider: usize) -> Option<CombinedUsage> {
 pub struct Sync {
     config: Option<Config>,
     revision: u64,
+    next_sync: Option<Instant>,
 }
 
 impl Sync {
     /// Called by the ledger thread after publishing the local scan, including unchanged scans.
     pub fn update(&mut self, local: &Summary) {
-        self.revision = state().revision;
+        let revision = state().revision;
+        let requested = revision != self.revision;
+        self.revision = revision;
         let config = Config::load().filter(Config::valid);
         {
             let mut state = state();
@@ -356,20 +440,36 @@ impl Sync {
                 return;
             }
             if self.config != config {
-                state.result = None;
-                state.status = Status::Syncing;
+                let same_connection = self
+                    .config
+                    .as_ref()
+                    .zip(config.as_ref())
+                    .is_some_and(|(old, new)| old.same_connection(new));
+                if !same_connection {
+                    state.result = None;
+                }
                 self.config = config;
+                self.next_sync = None;
             }
-            state.status = match &self.config {
-                None => Status::Unconfigured,
-                Some(config) if !config.enabled => Status::Disabled,
-                _ => state.status,
+            let Some(config) = &self.config else {
+                state.status = Status::Unconfigured;
+                return;
             };
+            state.interval = config.interval;
+            if !config.enabled {
+                state.status = Status::Disabled;
+                return;
+            }
+            if !requested && self.next_sync.is_some_and(|due| Instant::now() < due) {
+                return;
+            }
+            state.status = Status::Syncing;
         }
-        let Some(config) = self.config.as_ref().filter(|config| config.enabled) else {
+        let Some(config) = self.config.as_ref() else {
             return;
         };
         let result = exchange(config, local);
+        self.next_sync = Some(Instant::now() + config.interval.duration());
         let mut state = state();
         if state.revision != self.revision {
             return;
@@ -384,9 +484,15 @@ impl Sync {
     }
 
     pub fn wait(&self, interval: Duration) {
+        let interval = self.scan_delay(Instant::now(), interval);
         drop(
             CHANGED.wait_timeout_while(state(), interval, |state| state.revision == self.revision),
         );
+    }
+
+    fn scan_delay(&self, now: Instant, normal: Duration) -> Duration {
+        self.next_sync
+            .map_or(normal, |due| normal.min(due.saturating_duration_since(now)))
     }
 }
 
@@ -480,8 +586,12 @@ mod tests {
             CombinedUsage {
                 total: 100,
                 breakdown: Some(Breakdown {
-                    regular: 30,
-                    cache: 30,
+                    counts: TokenCounts {
+                        input: 20,
+                        output: 10,
+                        cache_read: 25,
+                        cache_write: 5
+                    },
                     unclassified: 40
                 }),
             }
@@ -515,12 +625,35 @@ mod tests {
         .unwrap();
         assert!(config.valid());
         assert!(config.enabled);
+        assert_eq!(config.interval, SyncInterval::FiveMinutes);
         assert_eq!(config.device_id, "original-laptop");
         let mut config = config;
         config.enabled = false;
+        config.interval = SyncInterval::ThirtyMinutes;
         let restored = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(!restored.enabled);
+        assert_eq!(restored.interval, SyncInterval::ThirtyMinutes);
         assert_eq!(restored.device_id, "original-laptop");
+    }
+
+    #[test]
+    fn auto_sync_wakes_early_for_short_intervals_without_delaying_local_scans() {
+        assert_eq!(
+            SyncInterval::ALL.map(|interval| interval.duration().as_secs()),
+            [60, 300, 600, 1800, 3600]
+        );
+        let now = Instant::now();
+        let normal = Duration::from_secs(300);
+        let mut sync = Sync::default();
+        assert_eq!(sync.scan_delay(now, normal), normal);
+        sync.next_sync = Some(now + SyncInterval::OneMinute.duration());
+        assert_eq!(sync.scan_delay(now, normal), Duration::from_secs(60));
+        assert_eq!(
+            sync.scan_delay(now + Duration::from_secs(60), normal),
+            Duration::ZERO
+        );
+        sync.next_sync = Some(now + SyncInterval::OneHour.duration());
+        assert_eq!(sync.scan_delay(now, normal), normal);
     }
 
     #[test]

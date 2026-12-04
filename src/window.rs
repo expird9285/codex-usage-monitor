@@ -3385,147 +3385,208 @@ fn short_day(day: &str) -> Option<String> {
     Some(format!("{month}/{date}"))
 }
 
-/// Cumulative token section of the hover card for provider `index`
-/// (0 Claude Code, 1 Codex, 2 Antigravity app and CLI together).
-fn cumulative_card_stats(
+struct CumulativeTokens {
+    total: u64,
+    breakdown: Option<crate::token_sync::Breakdown>,
+    local_cost_usd: Option<f64>,
+    synced: bool,
+}
+
+impl CumulativeTokens {
+    fn from_sources(
+        local: Option<crate::token_ledger::Totals>,
+        combined: Option<crate::token_sync::CombinedUsage>,
+    ) -> Option<Self> {
+        let local = local.filter(|totals| totals.total() > 0);
+        let local_cost_usd = local.map(|totals| totals.cost_usd);
+        if let Some(combined) = combined {
+            return Some(Self {
+                total: combined.total,
+                breakdown: combined.breakdown,
+                local_cost_usd,
+                synced: true,
+            });
+        }
+        let local = local?;
+        Some(Self {
+            total: local.total(),
+            breakdown: Some(crate::token_sync::Breakdown {
+                counts: local.into(),
+                unclassified: 0,
+            }),
+            local_cost_usd,
+            synced: false,
+        })
+    }
+}
+
+fn cumulative_token_rows(
     lang: TipLang,
     index: usize,
-) -> (Option<String>, Vec<crate::ring_card::CardStat>) {
+    usage: CumulativeTokens,
+) -> Vec<crate::ring_card::CardStat> {
     use crate::ring_card::CardStat;
     use crate::token_ledger::{format_tokens, format_usd};
-    let heading = lang.pick("累计用量", "누적 사용량", "All-time usage");
-    let Some(summary) = crate::token_ledger::summary() else {
-        let counting = lang.pick("正在统计…", "집계 중…", "Counting…");
-        return (Some(format!("{heading} · {counting}")), Vec::new());
-    };
-    let totals = summary.tools[index];
-    let title = match summary.since[index].as_deref().and_then(short_day) {
-        Some(day) => match lang {
-            TipLang::Chinese => format!("{heading} · 自 {day} 起"),
-            TipLang::Korean => format!("{heading} · {day}부터"),
-            TipLang::English => format!("{heading} · since {day}"),
-        },
-        None => heading.to_string(),
-    };
-    if totals.total() == 0 {
-        let none = lang.pick(
-            "此电脑上没有记录",
-            "이 PC에 기록 없음",
-            "No logs on this PC",
-        );
-        return (Some(format!("{title} · {none}")), Vec::new());
-    }
-    let (input, output, read, write) = (
+    let (input, output, read, write, cache) = (
         lang.pick("输入", "입력", "Input"),
         lang.pick("输出", "출력", "Output"),
         lang.pick("读取", "읽기", "Read"),
         lang.pick("写入", "쓰기", "Write"),
+        lang.pick("缓存", "캐시", "Cache"),
     );
     let mut stats = Vec::new();
-    if index == 0 {
+    if let (0, Some(breakdown)) = (index, usage.breakdown) {
+        let counts = breakdown.counts;
         stats.push(CardStat {
             label: lang
                 .pick("普通 token", "일반 토큰", "Regular tokens")
                 .into(),
-            value: format_tokens(totals.input + totals.output),
+            value: format_tokens(counts.regular()),
             detail: Some(format!(
                 "{input} {} · {output} {}",
-                format_tokens(totals.input),
-                format_tokens(totals.output)
+                format_tokens(counts.input),
+                format_tokens(counts.output)
             )),
         });
         stats.push(CardStat {
             label: lang.pick("缓存 token", "캐시 토큰", "Cache tokens").into(),
-            value: format_tokens(totals.cache_read + totals.cache_write),
+            value: format_tokens(counts.cache()),
             detail: Some(format!(
                 "{read} {} · {write} {}",
-                format_tokens(totals.cache_read),
-                format_tokens(totals.cache_write)
+                format_tokens(counts.cache_read),
+                format_tokens(counts.cache_write)
             )),
         });
     } else {
-        let cache = lang.pick("缓存", "캐시", "Cached");
         stats.push(CardStat {
             label: lang.pick("token", "토큰", "Tokens").into(),
-            value: format_tokens(totals.total()),
-            detail: Some(format!(
-                "{input} {} · {cache} {} · {output} {}",
-                format_tokens(totals.input + totals.cache_write),
-                format_tokens(totals.cache_read),
-                format_tokens(totals.output)
-            )),
+            value: format_tokens(usage.total),
+            detail: usage.breakdown.map(|breakdown| {
+                let counts = breakdown.counts;
+                format!(
+                    "{input} {} · {cache} {} · {output} {}",
+                    format_tokens(counts.input),
+                    format_tokens(counts.cache()),
+                    format_tokens(counts.output)
+                )
+            }),
         });
     }
-    stats.push(CardStat {
-        label: lang
-            .pick("按 API 价格估算", "API 환산 비용", "At API prices")
-            .into(),
-        value: format!("≈ {}", format_usd(totals.cost_usd)),
-        detail: None,
-    });
-    (Some(title), stats)
-}
-
-/// One tooltip line with the same totals, for the bar styles.
-fn cumulative_tooltip_line(lang: TipLang, index: usize) -> Option<String> {
-    use crate::token_ledger::{format_tokens, format_usd};
-    let summary = crate::token_ledger::summary()?;
-    let totals = summary.tools[index];
-    if totals.total() == 0 {
-        return None;
-    }
-    let heading = lang.pick("累计", "누적", "All-time");
-    let cost = format_usd(totals.cost_usd);
-    Some(if index == 0 {
-        let regular = format_tokens(totals.input + totals.output);
-        let cache = format_tokens(totals.cache_read + totals.cache_write);
-        match lang {
-            TipLang::Chinese => format!("{heading}: 普通 {regular} · 缓存 {cache} · ≈ {cost}"),
-            TipLang::Korean => format!("{heading}: 일반 {regular} · 캐시 {cache} · ≈ {cost}"),
-            TipLang::English => format!("{heading}: {regular} regular · {cache} cache · ≈ {cost}"),
-        }
-    } else {
-        let tokens = format_tokens(totals.total());
-        match lang {
-            TipLang::Chinese => format!("{heading}: {tokens} token · ≈ {cost}"),
-            TipLang::Korean => format!("{heading}: {tokens} 토큰 · ≈ {cost}"),
-            TipLang::English => format!("{heading}: {tokens} tokens · ≈ {cost}"),
-        }
-    })
-}
-
-fn combined_token_stats(lang: TipLang, index: usize) -> Vec<crate::ring_card::CardStat> {
-    use crate::ring_card::CardStat;
-    use crate::token_ledger::format_tokens;
-
-    let Some(usage) = crate::token_sync::combined_usage(index) else {
-        return Vec::new();
-    };
-    let mut stats = vec![CardStat {
-        label: lang
-            .pick("设备合计 token", "기기 합산 토큰", "Tokens across devices")
-            .into(),
-        value: format_tokens(usage.total),
-        detail: usage.breakdown.map(|counts| {
-            let regular = lang.pick("普通", "일반", "Regular");
-            let cache = lang.pick("缓存", "캐시", "Cache");
-            format!(
-                "{regular} {} · {cache} {}",
-                format_tokens(counts.regular),
-                format_tokens(counts.cache)
-            )
-        }),
-    }];
-    if let Some(counts) = usage.breakdown.filter(|counts| counts.unclassified > 0) {
+    if let Some(unknown) = usage
+        .breakdown
+        .map(|breakdown| breakdown.unclassified)
+        .filter(|total| *total > 0)
+    {
         stats.push(CardStat {
             label: lang
                 .pick("未分类 token", "미분류 토큰", "Unclassified tokens")
                 .into(),
-            value: format_tokens(counts.unclassified),
+            value: format_tokens(unknown),
+            detail: None,
+        });
+    }
+    if let Some(cost) = usage.local_cost_usd {
+        stats.push(CardStat {
+            label: if usage.synced {
+                lang.pick(
+                    "本机 API 费用估算",
+                    "이 PC API 환산 비용",
+                    "API cost on this PC",
+                )
+            } else {
+                lang.pick("按 API 价格估算", "API 환산 비용", "At API prices")
+            }
+            .into(),
+            value: format!("≈ {}", format_usd(cost)),
             detail: None,
         });
     }
     stats
+}
+
+/// Cumulative token section of the hover card for one provider.
+fn cumulative_card_stats(
+    lang: TipLang,
+    index: usize,
+) -> (Option<String>, Vec<crate::ring_card::CardStat>) {
+    let heading = lang.pick("累计用量", "누적 사용량", "All-time usage");
+    let summary = crate::token_ledger::summary();
+    let combined = crate::token_sync::combined_usage(index);
+    let local = summary.as_ref().map(|summary| summary.tools[index]);
+    let Some(usage) = CumulativeTokens::from_sources(local, combined) else {
+        let note = if summary.is_some() {
+            lang.pick(
+                "此电脑上没有记录",
+                "이 PC에 기록 없음",
+                "No logs on this PC",
+            )
+        } else {
+            lang.pick("正在统计…", "집계 중…", "Counting…")
+        };
+        return (Some(format!("{heading} · {note}")), Vec::new());
+    };
+    let title = if usage.synced {
+        let scope = lang.pick("设备合计", "기기 합산", "Across devices");
+        format!("{heading} · {scope}")
+    } else {
+        match summary
+            .as_ref()
+            .and_then(|summary| summary.since[index].as_deref())
+            .and_then(short_day)
+        {
+            Some(day) => match lang {
+                TipLang::Chinese => format!("{heading} · 自 {day} 起"),
+                TipLang::Korean => format!("{heading} · {day}부터"),
+                TipLang::English => format!("{heading} · since {day}"),
+            },
+            None => heading.to_string(),
+        }
+    };
+    (Some(title), cumulative_token_rows(lang, index, usage))
+}
+
+fn cumulative_tooltip_line(lang: TipLang, index: usize) -> Option<String> {
+    use crate::token_ledger::{format_tokens, format_usd};
+    let local = crate::token_ledger::summary().map(|summary| summary.tools[index]);
+    let usage = CumulativeTokens::from_sources(local, crate::token_sync::combined_usage(index))?;
+    let heading = lang.pick("累计", "누적", "All-time");
+    let mut parts = vec![heading.to_owned()];
+    if usage.synced {
+        parts.push(lang.pick("设备合计", "기기 합산", "Across devices").into());
+    }
+    if index != 0 || usage.synced || usage.breakdown.is_none() {
+        let tokens = lang.pick("token", "토큰", "tokens");
+        parts.push(format!("{} {tokens}", format_tokens(usage.total)));
+    }
+    if let Some(breakdown) = usage.breakdown.filter(|_| index == 0 || usage.synced) {
+        let regular = lang.pick("普通", "일반", "Regular");
+        let cache = lang.pick("缓存", "캐시", "Cache");
+        parts.push(format!(
+            "{regular} {}",
+            format_tokens(breakdown.counts.regular())
+        ));
+        parts.push(format!(
+            "{cache} {}",
+            format_tokens(breakdown.counts.cache())
+        ));
+        if breakdown.unclassified > 0 {
+            let unknown = lang.pick("未分类", "미분류", "Unclassified");
+            parts.push(format!(
+                "{unknown} {}",
+                format_tokens(breakdown.unclassified)
+            ));
+        }
+    }
+    if let Some(cost) = usage.local_cost_usd {
+        let amount = format!("≈ {}", format_usd(cost));
+        if usage.synced {
+            let pc = lang.pick("本机", "이 PC", "This PC");
+            parts.push(format!("{pc} {amount}"));
+        } else {
+            parts.push(amount);
+        }
+    }
+    Some(parts.join(" · "))
 }
 
 /// What the hover card shows for one provider ring.
@@ -3649,7 +3710,7 @@ fn ring_card_content(
     } else {
         (None, Vec::new())
     };
-    let mut extras: Vec<_> = s
+    let extras = s
         .popup
         .reset_tickets
         .then(|| reset_ticket_text(lang, index))
@@ -3661,9 +3722,6 @@ fn ring_card_content(
         })
         .into_iter()
         .collect();
-    if s.popup.all_time_usage {
-        extras.extend(combined_token_stats(lang, index));
-    }
     crate::ring_card::CardContent {
         provider: WIDGET_PROVIDERS[index],
         title: match index {
@@ -3822,12 +3880,6 @@ This provider did not return quota in the latest update.",
                     if let Some(line) = cumulative_tooltip_line(lang, id) {
                         text.push('\n');
                         text.push_str(&line);
-                    }
-                    for stat in combined_token_stats(lang, id) {
-                        text.push_str(&format!("\n{} · {}", stat.label, stat.value));
-                        if let Some(detail) = stat.detail {
-                            text.push_str(&format!(" ({detail})"));
-                        }
                     }
                 }
                 regions.push((
@@ -6064,6 +6116,49 @@ mod appearance_preview;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_usage_replaces_the_existing_token_rows() {
+        use crate::token_ledger::Totals;
+        use crate::token_sync::{Breakdown, CombinedUsage, TokenCounts};
+
+        let local = Totals {
+            input: 100,
+            cost_usd: 1.0,
+            ..Totals::default()
+        };
+        let combined = CombinedUsage {
+            total: 1000,
+            breakdown: Some(Breakdown {
+                counts: TokenCounts {
+                    input: 200,
+                    output: 300,
+                    cache_read: 400,
+                    cache_write: 100,
+                },
+                unclassified: 0,
+            }),
+        };
+        let usage = || CumulativeTokens::from_sources(Some(local), Some(combined)).unwrap();
+        let claude = cumulative_token_rows(TipLang::Korean, 0, usage());
+        assert_eq!(claude.len(), 3);
+        assert_eq!((&*claude[0].label, &*claude[0].value), ("일반 토큰", "500"));
+        assert_eq!((&*claude[1].label, &*claude[1].value), ("캐시 토큰", "500"));
+        assert_eq!(claude[2].label, "이 PC API 환산 비용");
+
+        let codex = cumulative_token_rows(TipLang::Korean, 1, usage());
+        assert_eq!(codex.len(), 2);
+        assert_eq!((&*codex[0].label, &*codex[0].value), ("토큰", "1K"));
+        assert_eq!(
+            codex[0].detail.as_deref(),
+            Some("입력 200 · 캐시 500 · 출력 300")
+        );
+        let local = CumulativeTokens::from_sources(Some(local), None).unwrap();
+        assert_eq!(
+            cumulative_token_rows(TipLang::Korean, 1, local)[0].value,
+            "100"
+        );
+    }
 
     #[test]
     fn ring_hover_spring_overshoots_slightly_then_settles() {
