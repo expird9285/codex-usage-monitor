@@ -24,6 +24,19 @@ const TOTALS = `
     FROM device_token_totals
 `;
 
+const UPSERT_NAME = `
+    INSERT INTO token_sync_device_names (device_id, device_name) VALUES (?1, ?2)
+    ON CONFLICT (device_id) DO UPDATE SET device_name = excluded.device_name
+    WHERE token_sync_device_names.device_name <> excluded.device_name
+`;
+
+const DEVICES = `
+    SELECT totals.device_id, names.device_name
+    FROM device_token_totals AS totals
+    LEFT JOIN token_sync_device_names AS names USING (device_id)
+    ORDER BY COALESCE(names.device_name, totals.device_id) COLLATE NOCASE, totals.device_id
+`;
+
 function json(body, status = 200) {
     return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 }
@@ -60,6 +73,8 @@ async function readSnapshot(request) {
 function validSnapshot(value) {
     return value !== null && typeof value === "object"
         && typeof value.device_id === "string" && DEVICE_ID.test(value.device_id)
+        && (value.device_name === undefined || (typeof value.device_name === "string"
+            && /^\P{C}{1,64}$/u.test(value.device_name) && value.device_name.trim().length > 0))
         && [value.claude, value.codex, value.antigravity].every(
             (count) => Number.isSafeInteger(count) && count >= 0,
         );
@@ -83,13 +98,22 @@ export default {
         if (!validSnapshot(snapshot)) {
             return json({ error: "invalid_snapshot" }, 400);
         }
-        const { device_id, claude, codex, antigravity } = snapshot;
+        const { device_id, device_name, claude, codex, antigravity } = snapshot;
         try {
-            const [, result] = await env.DB.batch([
-                env.DB.prepare(UPSERT).bind(device_id, claude, codex, antigravity),
-                env.DB.prepare(TOTALS),
+            const upsert = env.DB.prepare(UPSERT).bind(device_id, claude, codex, antigravity);
+            const totals = env.DB.prepare(TOTALS);
+            // Keep old clients' small response and leave any registered name intact.
+            if (device_name === undefined) {
+                const [, result] = await env.DB.batch([upsert, totals]);
+                return json(result.results[0]);
+            }
+            const [, , result, devices] = await env.DB.batch([
+                upsert,
+                env.DB.prepare(UPSERT_NAME).bind(device_id, device_name.trim()),
+                totals,
+                env.DB.prepare(DEVICES),
             ]);
-            return json(result.results[0]);
+            return json({ ...result.results[0], devices: devices.results });
         } catch {
             return json({ error: "sync_unavailable" }, 503);
         }

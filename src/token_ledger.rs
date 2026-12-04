@@ -137,7 +137,7 @@ pub fn spawn() {
                     save(&path, &ledger);
                 }
                 sync.update(&summary);
-                std::thread::sleep(SCAN_INTERVAL);
+                sync.wait(SCAN_INTERVAL);
             }
         });
     if let Err(error) = spawned {

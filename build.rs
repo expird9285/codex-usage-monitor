@@ -13,7 +13,8 @@ fn main() {
         .set("FileVersion", version)
         .set("ProductVersion", version)
         .set_version_info(VersionInfo::FILEVERSION, numeric_version)
-        .set_version_info(VersionInfo::PRODUCTVERSION, numeric_version);
+        .set_version_info(VersionInfo::PRODUCTVERSION, numeric_version)
+        .append_rc_content(include_str!("src/token_sync_dialog.rc"));
 
     res.compile().expect("Failed to compile Windows resources");
 }

@@ -31,6 +31,8 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 mod dropdown;
 #[path = "settings_raster.rs"]
 mod raster;
+#[path = "token_sync_dialog.rs"]
+mod token_sync_dialog;
 use raster::opaque;
 
 const CLASS: PCWSTR = w!("CodexUsageSettings");
@@ -116,6 +118,9 @@ enum Action {
     Command(u16),
     Display(HWND),
     Group(Option<String>),
+    ConfigureTokenSync,
+    SetTokenSync(bool),
+    SyncNow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -494,7 +499,7 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                 )
                 .hint(startup_hint)
             };
-            vec![
+            let mut result = vec![
                 choice(
                     strings.settings_theme,
                     &[
@@ -510,7 +515,9 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                 ),
                 choice(strings.language, &values, selected_language),
                 startup_row,
-            ]
+            ];
+            result.extend(sync_rows(s.language.tip_lang(), crate::token_sync::view()));
+            result
         }
         Page::Usage => {
             let providers = [s.show_codex, s.show_claude_code, s.show_antigravity];
@@ -675,6 +682,95 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
             result
         }
     }
+}
+
+fn sync_rows(lang: TipLang, view: crate::token_sync::View) -> Vec<Row> {
+    use crate::token_sync::Status;
+    let configured = view.status != Status::Unconfigured;
+    let enabled = configured && view.status != Status::Disabled;
+    let status = match view.status {
+        Status::Unconfigured => lang.pick(
+            "请先输入地址和令牌。",
+            "Worker 주소와 토큰을 먼저 입력하세요.",
+            "Enter a Worker address and token to get started.",
+        ),
+        Status::Disabled => lang.pick("同步已关闭。", "동기화가 꺼져 있습니다.", "Sync is off."),
+        Status::Syncing => lang.pick("正在同步…", "동기화 중…", "Syncing…"),
+        Status::Synced => lang.pick("已同步", "동기화 완료", "Synced"),
+        Status::Failed => lang.pick(
+            "无法同步。请检查连接、地址和令牌。",
+            "동기화에 실패했습니다. 연결, 주소와 토큰을 확인하세요.",
+            "Sync failed. Check the connection, address, and token.",
+        ),
+    };
+    let local_name = crate::token_sync::computer_name();
+    let mut result = vec![
+        section(lang.pick("同步", "동기화", "Sync")),
+        Row::Check {
+            item: OptionItem {
+                label: lang
+                    .pick(
+                        "跨设备同步 token",
+                        "기기 간 토큰 동기화",
+                        "Sync tokens across devices",
+                    )
+                    .into(),
+                action: Some(Action::SetTokenSync(!enabled)),
+                swatch: None,
+            },
+            checked: enabled,
+            enabled: configured,
+            hint: Some(if view.status == Status::Failed {
+                Hint::Warning(status.into())
+            } else {
+                Hint::Info(status.into())
+            }),
+        },
+        action(
+            lang.pick("同步连接", "동기화 연결", "Sync connection"),
+            info(format!(
+                "{} · {local_name}",
+                lang.pick("本机", "이 기기", "This PC")
+            )),
+            vec![
+                OptionItem {
+                    label: lang.pick("设置", "연결 설정", "Set up").into(),
+                    action: Some(Action::ConfigureTokenSync),
+                    swatch: None,
+                },
+                OptionItem {
+                    label: lang.pick("立即同步", "지금 동기화", "Sync now").into(),
+                    action: (enabled && view.status != Status::Syncing).then_some(Action::SyncNow),
+                    swatch: None,
+                },
+            ],
+        ),
+        section(lang.pick("已连接设备", "연결된 기기", "Connected devices")),
+    ];
+    if view.devices.is_empty() {
+        let note = if view.status == Status::Synced {
+            lang.pick(
+                "更新 Worker 后可显示设备列表。",
+                "기기 목록을 표시하려면 Worker를 업데이트하세요.",
+                "Update the Worker to see the device list.",
+            )
+        } else {
+            lang.pick(
+                "设备名称会在同步后显示。",
+                "동기화가 완료되면 기기 이름이 표시됩니다.",
+                "Device names appear after a sync.",
+            )
+        };
+        result.push(Row::Note(Hint::Info(note.into())));
+    }
+    for (name, current) in view.devices {
+        result.push(action(
+            name,
+            current.then(|| Hint::Info(lang.pick("本机", "이 기기", "This PC").into())),
+            Vec::new(),
+        ));
+    }
+    result
 }
 
 fn taskbar_rows(s: &AppState) -> Vec<Row> {
@@ -5259,6 +5355,23 @@ unsafe extern "system" fn settings_proc(
                     }
                     Some(Action::Display(target)) => select_settings_display(widget, target),
                     Some(Action::Group(group)) => select_antigravity_group(widget, group),
+                    Some(Action::ConfigureTokenSync) => {
+                        if let Some((language, theme)) = with_panel(|panel| {
+                            (panel.language.unwrap_or(LanguageId::English), panel.theme)
+                        }) {
+                            token_sync_dialog::edit(hwnd, language, theme);
+                        }
+                    }
+                    Some(Action::SetTokenSync(enabled)) => {
+                        if let Err(error) = crate::token_sync::set_enabled(enabled) {
+                            let lang = with_panel(|panel| panel.language)
+                                .flatten()
+                                .unwrap_or(LanguageId::English)
+                                .tip_lang();
+                            token_sync_dialog::show_error(hwnd, lang, error);
+                        }
+                    }
+                    Some(Action::SyncNow) => crate::token_sync::request_sync(),
                     None => {}
                 }
                 with_panel(|panel| {
