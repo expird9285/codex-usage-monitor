@@ -3388,7 +3388,8 @@ fn short_day(day: &str) -> Option<String> {
 struct CumulativeTokens {
     total: u64,
     breakdown: Option<crate::token_sync::Breakdown>,
-    local_cost_usd: Option<f64>,
+    cost_usd: Option<f64>,
+    partial_cost: bool,
     synced: bool,
 }
 
@@ -3397,27 +3398,55 @@ impl CumulativeTokens {
         local: Option<crate::token_ledger::Totals>,
         combined: Option<crate::token_sync::CombinedUsage>,
     ) -> Option<Self> {
-        let local = local.filter(|totals| totals.total() > 0);
-        let local_cost_usd = local.map(|totals| totals.cost_usd);
         if let Some(combined) = combined {
             return Some(Self {
                 total: combined.total,
                 breakdown: combined.breakdown,
-                local_cost_usd,
+                cost_usd: combined.cost.map(|cost| cost.usd()),
+                partial_cost: combined
+                    .cost
+                    .is_some_and(|cost| cost.covered_tokens < combined.total),
                 synced: true,
             });
         }
-        let local = local?;
+        let local = local.filter(|totals| totals.total() > 0)?;
         Some(Self {
             total: local.total(),
             breakdown: Some(crate::token_sync::Breakdown {
                 counts: local.into(),
                 unclassified: 0,
             }),
-            local_cost_usd,
+            cost_usd: Some(local.cost_usd),
+            partial_cost: false,
             synced: false,
         })
     }
+
+    fn cost_note(&self, lang: TipLang) -> Option<&'static str> {
+        if self.cost_usd.is_none() {
+            Some(lang.pick(
+                "等待费用同步",
+                "비용 동기화 대기 중",
+                "Waiting for cost sync",
+            ))
+        } else if self.partial_cost {
+            Some(lang.pick(
+                "部分 token 费用",
+                "일부 토큰 비용만 집계됨",
+                "Partial token cost",
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+fn cumulative_cost_label(lang: TipLang) -> &'static str {
+    lang.pick(
+        "累计 token API 费用估算",
+        "누적 토큰 API 환산 비용",
+        "All-time token cost at API rates",
+    )
 }
 
 fn cumulative_token_rows(
@@ -3485,22 +3514,13 @@ fn cumulative_token_rows(
             detail: None,
         });
     }
-    if let Some(cost) = usage.local_cost_usd {
-        stats.push(CardStat {
-            label: if usage.synced {
-                lang.pick(
-                    "本机 API 费用估算",
-                    "이 PC API 환산 비용",
-                    "API cost on this PC",
-                )
-            } else {
-                lang.pick("按 API 价格估算", "API 환산 비용", "At API prices")
-            }
-            .into(),
-            value: format!("≈ {}", format_usd(cost)),
-            detail: None,
-        });
-    }
+    stats.push(CardStat {
+        label: cumulative_cost_label(lang).into(),
+        value: usage
+            .cost_usd
+            .map_or_else(|| "—".into(), |cost| format!("≈ {}", format_usd(cost))),
+        detail: usage.cost_note(lang).map(str::to_owned),
+    });
     stats
 }
 
@@ -3577,14 +3597,11 @@ fn cumulative_tooltip_line(lang: TipLang, index: usize) -> Option<String> {
             ));
         }
     }
-    if let Some(cost) = usage.local_cost_usd {
-        let amount = format!("≈ {}", format_usd(cost));
-        if usage.synced {
-            let pc = lang.pick("本机", "이 PC", "This PC");
-            parts.push(format!("{pc} {amount}"));
-        } else {
-            parts.push(amount);
-        }
+    if let Some(cost) = usage.cost_usd {
+        parts.push(format!("≈ {}", format_usd(cost)));
+    }
+    if let Some(note) = usage.cost_note(lang) {
+        parts.push(note.into());
     }
     Some(parts.join(" · "))
 }
@@ -6120,7 +6137,7 @@ mod tests {
     #[test]
     fn combined_usage_replaces_the_existing_token_rows() {
         use crate::token_ledger::Totals;
-        use crate::token_sync::{Breakdown, CombinedUsage, TokenCounts};
+        use crate::token_sync::{Breakdown, CombinedCost, CombinedUsage, TokenCounts};
 
         let local = Totals {
             input: 100,
@@ -6138,13 +6155,19 @@ mod tests {
                 },
                 unclassified: 0,
             }),
+            cost: Some(CombinedCost {
+                microusd: 4_500_000,
+                covered_tokens: 1000,
+            }),
         };
         let usage = || CumulativeTokens::from_sources(Some(local), Some(combined)).unwrap();
         let claude = cumulative_token_rows(TipLang::Korean, 0, usage());
         assert_eq!(claude.len(), 3);
         assert_eq!((&*claude[0].label, &*claude[0].value), ("일반 토큰", "500"));
         assert_eq!((&*claude[1].label, &*claude[1].value), ("캐시 토큰", "500"));
-        assert_eq!(claude[2].label, "이 PC API 환산 비용");
+        assert_eq!(claude[2].label, "누적 토큰 API 환산 비용");
+        assert_eq!(claude[2].value, "≈ $4.50");
+        assert_eq!(claude[2].detail, None);
 
         let codex = cumulative_token_rows(TipLang::Korean, 1, usage());
         assert_eq!(codex.len(), 2);
@@ -6153,10 +6176,36 @@ mod tests {
             codex[0].detail.as_deref(),
             Some("입력 200 · 캐시 500 · 출력 300")
         );
-        let local = CumulativeTokens::from_sources(Some(local), None).unwrap();
+        let local_usage = CumulativeTokens::from_sources(Some(local), None).unwrap();
+        let local_rows = cumulative_token_rows(TipLang::Korean, 1, local_usage);
+        assert_eq!(local_rows[0].value, "100");
+        assert_eq!(local_rows[1].value, "≈ $1.00");
+
+        let legacy = CombinedUsage {
+            cost: None,
+            ..combined
+        };
+        let legacy_usage = CumulativeTokens::from_sources(Some(local), Some(legacy)).unwrap();
+        let legacy_rows = cumulative_token_rows(TipLang::Korean, 1, legacy_usage);
+        assert_eq!(legacy_rows[1].value, "—");
         assert_eq!(
-            cumulative_token_rows(TipLang::Korean, 1, local)[0].value,
-            "100"
+            legacy_rows[1].detail.as_deref(),
+            Some("비용 동기화 대기 중")
+        );
+
+        let partial = CombinedUsage {
+            cost: Some(CombinedCost {
+                microusd: 3_500_000,
+                covered_tokens: 900,
+            }),
+            ..combined
+        };
+        let partial_usage = CumulativeTokens::from_sources(None, Some(partial)).unwrap();
+        let partial_rows = cumulative_token_rows(TipLang::Korean, 1, partial_usage);
+        assert_eq!(partial_rows[1].value, "≈ $3.50");
+        assert_eq!(
+            partial_rows[1].detail.as_deref(),
+            Some("일부 토큰 비용만 집계됨")
         );
     }
 

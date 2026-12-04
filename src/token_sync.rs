@@ -243,6 +243,19 @@ struct Snapshot<'a> {
     codex: u64,
     antigravity: u64,
     breakdown: ByProvider<TokenCounts<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_microusd: Option<ByProvider<u64>>,
+}
+
+const MICROS_PER_USD: f64 = 1_000_000.0;
+
+fn cost_microusd(usd: f64) -> Option<u64> {
+    let micros = (usd * MICROS_PER_USD).round();
+    if usd >= 0.0 && micros <= 9_007_199_254_740_991.0 {
+        Some(micros as u64)
+    } else {
+        None
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -329,6 +342,13 @@ struct CombinedTotals {
     #[serde(default)]
     devices: Vec<Device>,
     breakdown: Option<ByProvider<TokenCounts<String>>>,
+    costs: Option<ByProvider<Option<CostStrings>>>,
+}
+
+#[derive(Deserialize)]
+struct CostStrings {
+    microusd: String,
+    covered_tokens: String,
 }
 
 #[derive(Deserialize)]
@@ -353,6 +373,19 @@ pub struct Breakdown {
 pub struct CombinedUsage {
     pub total: u64,
     pub breakdown: Option<Breakdown>,
+    pub cost: Option<CombinedCost>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CombinedCost {
+    pub microusd: u64,
+    pub covered_tokens: u64,
+}
+
+impl CombinedCost {
+    pub fn usd(self) -> f64 {
+        self.microusd as f64 / MICROS_PER_USD
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -498,6 +531,12 @@ impl Sync {
 
 fn exchange(config: &Config, local: &Summary) -> Option<SyncResult> {
     let [claude, codex, antigravity] = local.tools.map(|totals| totals.total());
+    let [claude_cost, codex_cost, antigravity_cost] =
+        local.tools.map(|totals| cost_microusd(totals.cost_usd));
+    let cost_microusd = match (claude_cost, codex_cost, antigravity_cost) {
+        (Some(claude), Some(codex), Some(antigravity)) => Some([claude, codex, antigravity].into()),
+        _ => None,
+    };
     let snapshot = Snapshot {
         device_id: &config.device_id,
         device_name: &computer_name(),
@@ -505,6 +544,7 @@ fn exchange(config: &Config, local: &Summary) -> Option<SyncResult> {
         codex,
         antigravity,
         breakdown: local.tools.map(TokenCounts::from).into(),
+        cost_microusd,
     };
     let tls = native_tls::TlsConnector::new().ok()?;
     let response = ureq::AgentBuilder::new()
@@ -549,10 +589,23 @@ fn parse_result(bytes: &[u8], local: [u64; 3], device_id: &str) -> Option<SyncRe
     let mut usage = combined.map(|total| CombinedUsage {
         total,
         breakdown: None,
+        cost: None,
     });
     if let Some(breakdown) = totals.breakdown {
         for (usage, counts) in usage.iter_mut().zip(breakdown.into_array()) {
             usage.breakdown = counts.summarize(usage.total);
+        }
+    }
+    if let Some(costs) = totals.costs {
+        for (usage, cost) in usage.iter_mut().zip(costs.into_array()) {
+            usage.cost = cost.and_then(|cost| {
+                let covered_tokens = cost.covered_tokens.parse().ok()?;
+                let microusd = cost.microusd.parse().ok()?;
+                (covered_tokens <= usage.total).then_some(CombinedCost {
+                    microusd,
+                    covered_tokens,
+                })
+            });
         }
     }
     Some(SyncResult {
@@ -575,6 +628,11 @@ mod tests {
                 "claude": {"input":"20","output":"10","cache_read":"25","cache_write":"5"},
                 "codex": {"input":"20","output":"10","cache_read":"40","cache_write":"0"},
                 "antigravity": {"input":"0","output":"0","cache_read":"0","cache_write":"0"}
+            },
+            "costs": {
+                "claude": {"microusd":"2300000", "covered_tokens":"60"},
+                "codex": {"microusd":"1500000", "covered_tokens":"70"},
+                "antigravity": {"microusd":"1", "covered_tokens":"99"}
             }
         }"#,
             [60, 70, 0],
@@ -594,9 +652,15 @@ mod tests {
                     },
                     unclassified: 40
                 }),
+                cost: Some(CombinedCost {
+                    microusd: 2_300_000,
+                    covered_tokens: 60,
+                }),
             }
         );
         assert_eq!(result.usage[1].breakdown.unwrap().unclassified, 0);
+        assert_eq!(result.usage[1].cost.unwrap().usd(), 1.5);
+        assert_eq!(result.usage[2].cost, None);
 
         let legacy = parse_result(
             br#"{"claude":"100", "codex":"70", "antigravity":"0"}"#,
@@ -608,7 +672,8 @@ mod tests {
             legacy.usage[0],
             CombinedUsage {
                 total: 100,
-                breakdown: None
+                breakdown: None,
+                cost: None,
             }
         );
     }

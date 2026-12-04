@@ -63,6 +63,25 @@ const BREAKDOWNS = `
     GROUP BY provider
 `;
 
+// Keep each estimate tied to the token count from the same device snapshot.
+const UPSERT_COST = `
+    INSERT INTO token_sync_costs (device_id, provider, covered_tokens, microusd)
+    VALUES (?1, ?2, ?3, ?4)
+    ON CONFLICT (device_id, provider) DO UPDATE SET
+        covered_tokens = excluded.covered_tokens,
+        microusd = excluded.microusd
+    WHERE excluded.covered_tokens > token_sync_costs.covered_tokens
+        OR (excluded.covered_tokens = token_sync_costs.covered_tokens
+            AND excluded.microusd <> token_sync_costs.microusd)
+`;
+
+const COSTS = `
+    SELECT provider, CAST(SUM(microusd) AS TEXT) AS microusd,
+           CAST(SUM(covered_tokens) AS TEXT) AS covered_tokens
+    FROM token_sync_costs
+    GROUP BY provider
+`;
+
 function json(body, status = 200) {
     return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 }
@@ -116,6 +135,11 @@ function validSnapshot(value) {
         && (value.breakdown === undefined || (value.breakdown !== null
             && typeof value.breakdown === "object" && PROVIDERS.every(
                 (provider) => validBreakdown(value.breakdown[provider], value[provider]),
+            )))
+        && (value.cost_microusd === undefined || (value.cost_microusd !== null
+            && typeof value.cost_microusd === "object" && PROVIDERS.every(
+                (provider) => validCount(value.cost_microusd[provider])
+                    && (value[provider] > 0 || value.cost_microusd[provider] === 0),
             )));
 }
 
@@ -137,12 +161,12 @@ export default {
         if (!validSnapshot(snapshot)) {
             return json({ error: "invalid_snapshot" }, 400);
         }
-        const { device_id, device_name, claude, codex, antigravity, breakdown } = snapshot;
+        const { device_id, device_name, claude, codex, antigravity, breakdown, cost_microusd } = snapshot;
         try {
             const upsert = env.DB.prepare(UPSERT).bind(device_id, claude, codex, antigravity);
             const totals = env.DB.prepare(TOTALS);
             // Keep old clients' small response and leave any registered name intact.
-            if (device_name === undefined && breakdown === undefined) {
+            if (device_name === undefined && breakdown === undefined && cost_microusd === undefined) {
                 const [, result] = await env.DB.batch([upsert, totals]);
                 return json(result.results[0]);
             }
@@ -160,11 +184,26 @@ export default {
                 }
                 reads.push(env.DB.prepare(BREAKDOWNS));
             }
+            if (cost_microusd !== undefined) {
+                for (const provider of PROVIDERS) {
+                    writes.push(env.DB.prepare(UPSERT_COST).bind(
+                        device_id, provider, snapshot[provider], cost_microusd[provider],
+                    ));
+                }
+                reads.push(env.DB.prepare(COSTS));
+            }
             const results = await env.DB.batch([...writes, ...reads]);
-            const [result, devices, counts] = results.slice(writes.length);
+            const [result, devices, ...details] = results.slice(writes.length);
             const response = { ...result.results[0], devices: devices.results };
-            if (counts) {
+            if (breakdown !== undefined) {
+                const counts = details[0];
                 response.breakdown = Object.fromEntries(counts.results.map(
+                    ({ provider, ...values }) => [provider, values],
+                ));
+            }
+            if (cost_microusd !== undefined) {
+                const costs = details.at(-1);
+                response.costs = Object.fromEntries(costs.results.map(
                     ({ provider, ...values }) => [provider, values],
                 ));
             }

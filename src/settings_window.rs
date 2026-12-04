@@ -1147,9 +1147,9 @@ fn popup_rows(s: &AppState) -> Vec<Row> {
             IDM_POPUP_ALL_TIME_USAGE,
             s.popup.all_time_usage,
         ).hint(info(lang.pick(
-            "显示累计 token 和本机的估算 API 费用。开启同步后显示设备合计。",
-            "누적 토큰과 이 PC의 API 환산 비용을 표시합니다. 동기화하면 기기 합계가 표시됩니다.",
-            "Show cumulative tokens and estimated API cost for this PC. Sync combines tokens across devices.",
+            "显示累计 token 和估算 API 费用。开启同步后，两项均按设备合计。",
+            "누적 토큰과 API 환산 비용을 표시합니다. 동기화하면 두 항목 모두 기기 합계가 표시됩니다.",
+            "Show cumulative tokens and estimated API cost. Sync combines both across devices.",
         ))),
     ];
     let sample = appearance_preview::PopupSample::from_state(s);

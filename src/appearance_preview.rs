@@ -211,9 +211,7 @@ impl PopupSample {
                 });
             }
             stats.push(CardStat {
-                label: lang
-                    .pick("按 API 价格估算", "API 환산 비용", "At API prices")
-                    .into(),
+                label: cumulative_cost_label(lang).into(),
                 value: "≈ $18.40".into(),
                 detail: None,
             });

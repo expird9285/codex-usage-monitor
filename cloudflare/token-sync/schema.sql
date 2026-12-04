@@ -20,3 +20,11 @@ CREATE TABLE IF NOT EXISTS token_sync_breakdowns (
     CHECK (input + output + cache_read + cache_write <= 9007199254740991),
     PRIMARY KEY (device_id, provider)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS token_sync_costs (
+    device_id TEXT NOT NULL REFERENCES device_token_totals(device_id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex', 'antigravity')),
+    covered_tokens INTEGER NOT NULL CHECK (covered_tokens BETWEEN 0 AND 9007199254740991),
+    microusd INTEGER NOT NULL CHECK (microusd BETWEEN 0 AND 9007199254740991),
+    PRIMARY KEY (device_id, provider)
+) STRICT;
