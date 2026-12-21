@@ -17,6 +17,13 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const ANTIGRAVITY_CREDENTIAL_TARGET: &str = "gemini:antigravity";
+const ANTIGRAVITY_UNIFIED_CREDENTIAL_TARGET: &str = "gemini:antigravity-unified";
+const ANTIGRAVITY_CREDENTIAL_TARGETS: &[&str] = &[
+    ANTIGRAVITY_CREDENTIAL_TARGET,
+    ANTIGRAVITY_UNIFIED_CREDENTIAL_TARGET,
+];
+const ANTIGRAVITY_CLI_PRINT_TIMEOUT: &str = "30s";
+const ANTIGRAVITY_CLI_WAIT_TIMEOUT: Duration = Duration::from_secs(35);
 const ANTIGRAVITY_ENDPOINTS: &[&str] = &[
     "https://daily-cloudcode-pa.googleapis.com",
     "https://daily-cloudcode-pa.sandbox.googleapis.com",
@@ -26,7 +33,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 /// After a failed Antigravity CLI lookup, use the account quota summary for a while
 /// instead of spawning `agy` on every poll.
 const ANTIGRAVITY_CLI_FAILURE_BACKOFF: Duration = Duration::from_secs(10 * 60);
-static ANTIGRAVITY_CLI_FAILED_AT: std::sync::Mutex<Option<std::time::Instant>> =
+static ANTIGRAVITY_CLI_FAILURE: std::sync::Mutex<Option<AntigravityCliFailure>> =
     std::sync::Mutex::new(None);
 
 const MODEL_FALLBACK_CHAIN: &[&str] = &["claude-3-haiku-20240307", "claude-haiku-4-5-20251001"];
@@ -122,9 +129,33 @@ struct AntigravityAuthFile {
     token: AntigravityTokenData,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct AntigravityTokenData {
     access_token: String,
+    expiry: Option<String>,
+}
+
+enum AntigravityCliOutcome {
+    Usage(UsageData),
+    AuthRequired,
+    Failed(PollError),
+}
+
+impl AntigravityCliOutcome {
+    fn from_error(error: PollError) -> Self {
+        match error {
+            PollError::AuthRequired => Self::AuthRequired,
+            error => Self::Failed(error),
+        }
+    }
+
+    fn error(&self) -> Option<PollError> {
+        match self {
+            Self::Usage(_) => None,
+            Self::AuthRequired => Some(PollError::AuthRequired),
+            Self::Failed(error) => Some(*error),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -257,16 +288,75 @@ fn poll_codex_with(
 }
 
 fn poll_antigravity(group: Option<&str>) -> Result<UsageData, PollError> {
-    if let Some(path) = antigravity_cli_path().filter(|_| !antigravity_cli_backing_off()) {
-        if let Some(usage) = fetch_antigravity_cli_usage(path, group) {
-            set_antigravity_cli_failed_at(None);
-            return Ok(usage);
+    poll_antigravity_with(
+        antigravity_cli_path(),
+        |path| fetch_antigravity_cli_usage_with_backoff(path, group),
+        read_antigravity_legacy_credentials,
+        has_any_antigravity_credentials,
+        |token| fetch_antigravity_usage(token, group),
+        SystemTime::now(),
+    )
+}
+
+fn poll_antigravity_with(
+    cli_path: Option<PathBuf>,
+    fetch_cli: impl FnOnce(PathBuf) -> AntigravityCliOutcome,
+    read_legacy_creds: impl FnOnce() -> Option<AntigravityTokenData>,
+    has_any_creds: impl FnOnce() -> bool,
+    fetch_http: impl FnOnce(&str) -> Result<UsageData, PollError>,
+    now: SystemTime,
+) -> Result<UsageData, PollError> {
+    if let Some(path) = cli_path {
+        let cli_error = match fetch_cli(path) {
+            AntigravityCliOutcome::Usage(usage) => return Ok(usage),
+            AntigravityCliOutcome::AuthRequired => {
+                diagnose::log("Antigravity CLI quota lookup reported authentication required");
+                return Err(PollError::AuthRequired);
+            }
+            AntigravityCliOutcome::Failed(error) => error,
+        };
+
+        // Do not turn a transient CLI failure into a false "re-login required" alert
+        // by sending a stale legacy token when desktop Antigravity uses the unified slot.
+        match read_legacy_creds() {
+            Some(creds) if !is_rfc3339_token_expired(creds.expiry.as_deref(), now) => {
+                diagnose::log(
+                    "Antigravity CLI quota lookup failed; trying non-expired legacy account quota summary",
+                );
+                match fetch_http(&creds.access_token) {
+                    Ok(usage) => return Ok(usage),
+                    Err(error) => {
+                        diagnose::log(format!(
+                            "Antigravity legacy fallback failed ({}); preserving CLI error ({})",
+                            error.category(),
+                            cli_error.category()
+                        ));
+                        return Err(cli_error);
+                    }
+                }
+            }
+            Some(_) => {
+                diagnose::log(
+                    "Antigravity CLI quota lookup failed; skipping expired legacy credential fallback",
+                );
+                return Err(cli_error);
+            }
+            None => {
+                if has_any_creds() {
+                    diagnose::log(
+                        "Antigravity CLI quota lookup failed; keeping retryable error because unified credentials exist",
+                    );
+                    return Err(cli_error);
+                }
+                diagnose::log(
+                    "Antigravity CLI quota lookup failed and no Antigravity credentials found",
+                );
+                return Err(PollError::NoCredentials);
+            }
         }
-        set_antigravity_cli_failed_at(Some(std::time::Instant::now()));
-        diagnose::log("Antigravity CLI quota lookup failed; trying the account quota summary");
     }
 
-    let creds = match read_antigravity_credentials() {
+    let creds = match read_legacy_creds() {
         Some(creds) => creds,
         None => {
             diagnose::log("Antigravity usage poll failed: no Antigravity credentials found");
@@ -274,7 +364,12 @@ fn poll_antigravity(group: Option<&str>) -> Result<UsageData, PollError> {
         }
     };
 
-    fetch_antigravity_usage(&creds.access_token, group)
+    if is_rfc3339_token_expired(creds.expiry.as_deref(), now) {
+        diagnose::log("Antigravity legacy credentials are expired");
+        return Err(PollError::TokenExpired);
+    }
+
+    fetch_http(&creds.access_token)
 }
 
 fn refresh_or_fallback(creds: Credentials) -> Result<Credentials, PollError> {
@@ -497,23 +592,43 @@ fn cli_refresh_codex_token() {
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     let mut child = cmd.spawn().ok()?;
     let start = std::time::Instant::now();
-    // Drain stdout while the child is running so a full pipe cannot prevent exit.
-    let reader = child.stdout.take().map(|mut stdout| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
-            let _ = sender.send(result);
-        });
-        receiver
-    });
+    // Drain stdout and stderr while the child is running so full pipes cannot prevent exit.
+    let spawn_reader = |pipe: Option<Box<dyn Read + Send>>| {
+        pipe.map(|mut reader| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let result = reader.read_to_end(&mut bytes).map(|_| bytes);
+                let _ = sender.send(result);
+            });
+            receiver
+        })
+    };
+    let stdout_reader = spawn_reader(
+        child
+            .stdout
+            .take()
+            .map(|stdout| Box::new(stdout) as Box<dyn Read + Send>),
+    );
+    let stderr_reader = spawn_reader(
+        child
+            .stderr
+            .take()
+            .map(|stderr| Box::new(stderr) as Box<dyn Read + Send>),
+    );
 
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
                 let mut output = child.wait_with_output().ok()?;
-                if let Some(reader) = reader {
+                if let Some(reader) = stdout_reader {
                     output.stdout = reader
+                        .recv_timeout(timeout.saturating_sub(start.elapsed()))
+                        .ok()?
+                        .ok()?;
+                }
+                if let Some(reader) = stderr_reader {
+                    output.stderr = reader
                         .recv_timeout(timeout.saturating_sub(start.elapsed()))
                         .ok()?
                         .ok()?;
@@ -1073,47 +1188,129 @@ fn antigravity_cli_path() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn antigravity_cli_backing_off() -> bool {
-    ANTIGRAVITY_CLI_FAILED_AT
-        .lock()
-        .ok()
-        .and_then(|failed_at| *failed_at)
-        .is_some_and(|at| at.elapsed() < ANTIGRAVITY_CLI_FAILURE_BACKOFF)
+/// The last failed CLI lookup, remembered so that `agy` is not spawned on every poll.
+struct AntigravityCliFailure {
+    at: std::time::Instant,
+    error: PollError,
+    credentials: String,
 }
 
-fn set_antigravity_cli_failed_at(value: Option<std::time::Instant>) {
-    if let Ok(mut failed_at) = ANTIGRAVITY_CLI_FAILED_AT.lock() {
-        *failed_at = value;
+impl AntigravityCliFailure {
+    /// A changed sign-in ends the back-off early, so logging in again takes effect at once.
+    fn still_applies(&self, now: std::time::Instant, credentials: &str) -> bool {
+        now.saturating_duration_since(self.at) < ANTIGRAVITY_CLI_FAILURE_BACKOFF
+            && self.credentials == credentials
     }
 }
 
-fn fetch_antigravity_cli_usage(path: PathBuf, group: Option<&str>) -> Option<UsageData> {
-    let bin_dir = path.parent()?;
+/// Repeat the last CLI error while backing off instead of reporting a different one, so
+/// the caller still tells a transient failure from a required login.
+fn fetch_antigravity_cli_usage_with_backoff(
+    path: PathBuf,
+    group: Option<&str>,
+) -> AntigravityCliOutcome {
+    let credentials = antigravity_credential_watch_signature();
+    let recent = ANTIGRAVITY_CLI_FAILURE.lock().ok().and_then(|failure| {
+        failure
+            .as_ref()
+            .filter(|failure| failure.still_applies(std::time::Instant::now(), &credentials))
+            .map(|failure| failure.error)
+    });
+    if let Some(error) = recent {
+        return AntigravityCliOutcome::from_error(error);
+    }
+
+    let outcome = fetch_antigravity_cli_usage(path, group);
+    let failure = outcome.error().map(|error| AntigravityCliFailure {
+        at: std::time::Instant::now(),
+        error,
+        // Read again: the CLI may have rewritten its own credentials while it ran.
+        credentials: antigravity_credential_watch_signature(),
+    });
+    if let Ok(mut last) = ANTIGRAVITY_CLI_FAILURE.lock() {
+        *last = failure;
+    }
+    outcome
+}
+
+fn fetch_antigravity_cli_usage(path: PathBuf, group: Option<&str>) -> AntigravityCliOutcome {
+    let Some(parent) = path.parent() else {
+        diagnose::log("Antigravity CLI path has no parent directory");
+        return AntigravityCliOutcome::Failed(PollError::RequestFailed);
+    };
     let mut command = Command::new(&path);
     command
-        .current_dir(bin_dir)
+        .current_dir(parent)
         // When `agy --print` cannot refresh its token it starts an interactive OAuth flow
         // and opens a browser through `rundll32`. Limiting PATH to agy's own folder makes
         // that launch fail, so a background poll never pops up a login window.
-        .env("PATH", bin_dir)
+        .env("PATH", parent)
         .args([
             "--print",
             "/usage",
             "--output-format",
             "json",
             "--print-timeout",
-            "15s",
+            ANTIGRAVITY_CLI_PRINT_TIMEOUT,
         ])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let output = run_with_timeout(&mut command, Duration::from_secs(20))?;
+        .stderr(Stdio::piped());
+    let Some(output) = run_with_timeout(&mut command, ANTIGRAVITY_CLI_WAIT_TIMEOUT) else {
+        diagnose::log("Antigravity CLI quota lookup timed out or failed to start");
+        return AntigravityCliOutcome::Failed(PollError::NetworkUnavailable);
+    };
     if !output.status.success() {
-        return None;
+        let auth_error = is_antigravity_cli_auth_error(&output.stdout, &output.stderr);
+        diagnose::log(format!(
+            "Antigravity CLI quota lookup exited with status {} (auth_error={auth_error})",
+            output.status
+        ));
+        return if auth_error {
+            AntigravityCliOutcome::AuthRequired
+        } else {
+            AntigravityCliOutcome::Failed(PollError::RequestFailed)
+        };
     }
-    parse_antigravity_cli_usage(&output.stdout, group)
+    match parse_antigravity_cli_usage(&output.stdout, group) {
+        Some(usage) => AntigravityCliOutcome::Usage(usage),
+        None => {
+            let auth_error = is_antigravity_cli_auth_error(&output.stdout, &output.stderr);
+            diagnose::log(format!(
+                "unable to parse Antigravity CLI quota output (auth_error={auth_error})"
+            ));
+            if auth_error {
+                AntigravityCliOutcome::AuthRequired
+            } else {
+                AntigravityCliOutcome::Failed(PollError::RequestFailed)
+            }
+        }
+    }
+}
+
+fn is_antigravity_cli_auth_error(stdout: &[u8], stderr: &[u8]) -> bool {
+    const MARKERS: &[&str] = &[
+        "not logged in",
+        "not signed in",
+        "login required",
+        "please log in",
+        "please sign in",
+        "sign in again",
+        "log in again",
+        "unauthenticated",
+        "unauthorized",
+        "invalid_grant",
+        "authentication required",
+    ];
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr)
+    )
+    .to_ascii_lowercase();
+    MARKERS.iter().any(|marker| combined.contains(marker))
 }
 
 fn parse_antigravity_cli_usage(stdout: &[u8], group: Option<&str>) -> Option<UsageData> {
@@ -1126,17 +1323,34 @@ fn parse_antigravity_cli_usage(stdout: &[u8], group: Option<&str>) -> Option<Usa
 
 fn antigravity_credential_watch_signature() -> String {
     let cli_path = antigravity_cli_path();
-    let Some(content) = read_windows_generic_credential(ANTIGRAVITY_CREDENTIAL_TARGET) else {
-        return format!("{ANTIGRAVITY_CREDENTIAL_TARGET}|missing|{cli_path:?}");
-    };
+    let entries: Vec<(&str, Option<String>)> = ANTIGRAVITY_CREDENTIAL_TARGETS
+        .iter()
+        .map(|target| (*target, read_windows_generic_credential(target)))
+        .collect();
+    format_antigravity_credential_watch_signature(cli_path.as_deref(), &entries)
+}
 
-    let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
-    format!(
-        "{ANTIGRAVITY_CREDENTIAL_TARGET}|present|{}|{}|{cli_path:?}",
-        content.len(),
-        hasher.finish(),
-    )
+fn format_antigravity_credential_watch_signature(
+    cli_path: Option<&std::path::Path>,
+    entries: &[(&str, Option<String>)],
+) -> String {
+    let mut parts = Vec::with_capacity(entries.len() + 1);
+    for (target, content) in entries {
+        match content {
+            Some(content) => {
+                let mut hasher = DefaultHasher::new();
+                content.hash(&mut hasher);
+                parts.push(format!(
+                    "{target}|present|{}|{}",
+                    content.len(),
+                    hasher.finish()
+                ));
+            }
+            None => parts.push(format!("{target}|missing")),
+        }
+    }
+    parts.push(format!("cli:{cli_path:?}"));
+    parts.join(";")
 }
 
 fn fetch_antigravity_usage(token: &str, group: Option<&str>) -> Result<UsageData, PollError> {
@@ -1414,7 +1628,7 @@ fn read_codex_credentials() -> Option<CodexTokenData> {
     auth.tokens.filter(|tokens| !tokens.access_token.is_empty())
 }
 
-fn read_antigravity_credentials() -> Option<AntigravityTokenData> {
+fn read_antigravity_legacy_credentials() -> Option<AntigravityTokenData> {
     let content = read_windows_generic_credential(ANTIGRAVITY_CREDENTIAL_TARGET)?;
     let auth: AntigravityAuthFile = serde_json::from_str(&content).ok()?;
     if auth.token.access_token.is_empty() {
@@ -1422,6 +1636,19 @@ fn read_antigravity_credentials() -> Option<AntigravityTokenData> {
     } else {
         Some(auth.token)
     }
+}
+
+fn has_any_antigravity_credentials() -> bool {
+    ANTIGRAVITY_CREDENTIAL_TARGETS
+        .iter()
+        .any(|target| read_windows_generic_credential(target).is_some())
+}
+
+fn is_rfc3339_token_expired(expiry: Option<&str>, now: SystemTime) -> bool {
+    let Some(expires_at) = parse_iso8601(expiry) else {
+        return false;
+    };
+    expires_at <= now
 }
 
 fn read_windows_generic_credential(target: &str) -> Option<String> {
@@ -2377,5 +2604,173 @@ mod tests {
         assert!(select_antigravity_group(summary(), None)
             .session
             .has_reading());
+    }
+
+    #[test]
+    fn antigravity_cli_transient_failure_skips_expired_legacy_token_and_avoids_auth_error() {
+        let now = parse_iso8601(Some("2026-12-21T03:25:00Z")).unwrap();
+        let result = poll_antigravity_with(
+            Some(PathBuf::from(r"C:\agy\agy.exe")),
+            |_| AntigravityCliOutcome::Failed(PollError::NetworkUnavailable),
+            || {
+                Some(AntigravityTokenData {
+                    access_token: "stale-legacy-token".into(),
+                    expiry: Some("2026-12-21T02:55:18+08:00".into()),
+                })
+            },
+            || true,
+            |_| panic!("expired legacy token must not be sent after a transient CLI failure"),
+            now,
+        );
+        assert_eq!(result.unwrap_err(), PollError::NetworkUnavailable);
+    }
+
+    #[test]
+    fn antigravity_cli_transient_failure_uses_fresh_legacy_token_fallback() {
+        let now = parse_iso8601(Some("2026-12-21T03:25:00Z")).unwrap();
+        let mut expected = UsageData::default();
+        expected.session = UsageSection::reported(25.0, None);
+        let result = poll_antigravity_with(
+            Some(PathBuf::from(r"C:\agy\agy.exe")),
+            |_| AntigravityCliOutcome::Failed(PollError::RequestFailed),
+            || {
+                Some(AntigravityTokenData {
+                    access_token: "fresh-legacy-token".into(),
+                    expiry: Some("2026-12-21T12:00:00+08:00".into()),
+                })
+            },
+            || true,
+            |token| {
+                assert_eq!(token, "fresh-legacy-token");
+                Ok(expected.clone())
+            },
+            now,
+        );
+        assert_eq!(result.unwrap().session.percentage, 25.0);
+    }
+
+    #[test]
+    fn antigravity_cli_transient_failure_keeps_retryable_error_when_fallback_returns_auth_required()
+    {
+        let now = parse_iso8601(Some("2026-12-21T03:25:00Z")).unwrap();
+        let result = poll_antigravity_with(
+            Some(PathBuf::from(r"C:\agy\agy.exe")),
+            |_| AntigravityCliOutcome::Failed(PollError::NetworkUnavailable),
+            || {
+                Some(AntigravityTokenData {
+                    access_token: "revoked-legacy-token".into(),
+                    expiry: None,
+                })
+            },
+            || true,
+            |_| Err(PollError::AuthRequired),
+            now,
+        );
+        assert_eq!(result.unwrap_err(), PollError::NetworkUnavailable);
+    }
+
+    #[test]
+    fn antigravity_cli_transient_failure_with_unified_slot_only_keeps_retryable_error() {
+        let now = parse_iso8601(Some("2026-12-21T03:25:00Z")).unwrap();
+        let result = poll_antigravity_with(
+            Some(PathBuf::from(r"C:\agy\agy.exe")),
+            |_| AntigravityCliOutcome::Failed(PollError::NetworkUnavailable),
+            || None,
+            || true,
+            |_| panic!("HTTP fallback should not run when legacy token is absent"),
+            now,
+        );
+        assert_eq!(result.unwrap_err(), PollError::NetworkUnavailable);
+    }
+
+    #[test]
+    fn antigravity_cli_backoff_ends_on_timeout_or_credential_change() {
+        let at = std::time::Instant::now();
+        let failure = AntigravityCliFailure {
+            at,
+            error: PollError::AuthRequired,
+            credentials: "signed-out".into(),
+        };
+        let soon = at + Duration::from_secs(60);
+        assert!(failure.still_applies(soon, "signed-out"));
+        assert!(!failure.still_applies(soon, "signed-in-again"));
+        assert!(!failure.still_applies(at + ANTIGRAVITY_CLI_FAILURE_BACKOFF, "signed-out"));
+    }
+
+    #[test]
+    fn antigravity_cli_backoff_repeats_the_same_kind_of_error() {
+        for error in [
+            PollError::AuthRequired,
+            PollError::NetworkUnavailable,
+            PollError::RequestFailed,
+        ] {
+            let outcome = AntigravityCliOutcome::from_error(error);
+            assert_eq!(outcome.error(), Some(error));
+            assert_eq!(
+                matches!(outcome, AntigravityCliOutcome::AuthRequired),
+                error == PollError::AuthRequired
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_cli_auth_error_detection_matches_login_failures_without_false_positives() {
+        assert!(is_antigravity_cli_auth_error(
+            b"",
+            b"Error: not logged in. Please run login."
+        ));
+        assert!(is_antigravity_cli_auth_error(
+            br#"{"status":"ERROR","response":"UNAUTHENTICATED"}"#,
+            b""
+        ));
+        assert!(!is_antigravity_cli_auth_error(
+            b"",
+            b"Error: context deadline exceeded"
+        ));
+        assert!(!is_antigravity_cli_auth_error(
+            br#"{"status":"SUCCESS"}"#,
+            b""
+        ));
+    }
+
+    #[test]
+    fn antigravity_credential_watch_detects_unified_slot_updates() {
+        let cli = Some(std::path::Path::new(r"C:\agy\agy.exe"));
+        let before = format_antigravity_credential_watch_signature(
+            cli,
+            &[
+                (ANTIGRAVITY_CREDENTIAL_TARGET, Some("legacy-v1".into())),
+                (
+                    ANTIGRAVITY_UNIFIED_CREDENTIAL_TARGET,
+                    Some("unified-v1".into()),
+                ),
+            ],
+        );
+        let after = format_antigravity_credential_watch_signature(
+            cli,
+            &[
+                (ANTIGRAVITY_CREDENTIAL_TARGET, Some("legacy-v1".into())),
+                (
+                    ANTIGRAVITY_UNIFIED_CREDENTIAL_TARGET,
+                    Some("unified-v2".into()),
+                ),
+            ],
+        );
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn antigravity_rfc3339_expiry_detection_handles_valid_and_missing_values() {
+        let now = parse_iso8601(Some("2026-12-21T03:25:00Z")).unwrap();
+        assert!(is_rfc3339_token_expired(
+            Some("2026-12-21T02:55:18.2177481+08:00"),
+            now
+        ));
+        assert!(!is_rfc3339_token_expired(
+            Some("2026-12-21T11:33:07.4504135+08:00"),
+            now
+        ));
+        assert!(!is_rfc3339_token_expired(None, now));
+        assert!(!is_rfc3339_token_expired(Some("not-a-timestamp"), now));
     }
 }
