@@ -3,7 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, RECT, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayDevicesW, GetMonitorInfoW, MonitorFromPoint, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
+    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -59,7 +60,8 @@ pub struct TaskbarWindow {
 }
 
 /// Windows display device name (for example \\.\DISPLAY2) for a taskbar.
-/// Unlike enumeration order, this survives taskbar recreation and rearrangement.
+/// Unlike enumeration order, this survives taskbar recreation and rearrangement, but
+/// Windows may renumber it at boot; use `monitor_id` to recognize a monitor later.
 pub fn taskbar_monitor_device(taskbar: &TaskbarWindow) -> Option<String> {
     let point = windows::Win32::Foundation::POINT {
         x: taskbar.rect.left + (taskbar.rect.right - taskbar.rect.left) / 2,
@@ -82,6 +84,40 @@ pub fn taskbar_monitor_device(taskbar: &TaskbarWindow) -> Option<String> {
             .unwrap_or(info.szDevice.len());
         Some(String::from_utf16_lossy(&info.szDevice[..len]))
     }
+}
+
+/// Device interface path of the monitor shown on a display device, for example
+/// `\\?\DISPLAY#SAM7278#5&3958db9a&0&UID160004#{...}`. It names the monitor model and the
+/// connector, so it stays the same when `\\.\DISPLAYn` is renumbered by a reboot.
+pub fn monitor_id(device: &str) -> Option<String> {
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+    let device = wide_str(device);
+    for index in 0.. {
+        let mut monitor = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let found = unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR::from_raw(device.as_ptr()),
+                index,
+                &mut monitor,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        };
+        if !found.as_bool() {
+            break;
+        }
+        if monitor.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
+            let len = monitor
+                .DeviceID
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(monitor.DeviceID.len());
+            return (len > 0).then(|| String::from_utf16_lossy(&monitor.DeviceID[..len]));
+        }
+    }
+    None
 }
 
 pub fn find_taskbars() -> Vec<TaskbarWindow> {

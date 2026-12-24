@@ -6063,6 +6063,7 @@ mod tests {
                     last_update_check_unix: None,
                     taskbar_index: 0,
                     monitor_device: None,
+                    monitor_id: None,
                     tray_offset: 0,
                     anchor_left: true,
                     dragging: false,

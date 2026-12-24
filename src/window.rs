@@ -113,6 +113,7 @@ struct AppState {
 
     taskbar_index: usize,
     monitor_device: Option<String>,
+    monitor_id: Option<String>,
     tray_offset: i32,
     anchor_left: bool,
     dragging: bool,
@@ -325,11 +326,17 @@ fn spawn_taskbar_watchdog() {
         let attachment = {
             let state = lock_state();
             state.as_ref().and_then(|s| {
-                s.taskbar_hwnd
-                    .map(|taskbar| (taskbar, s.hwnd, s.monitor_device.clone()))
+                s.taskbar_hwnd.map(|taskbar| {
+                    (
+                        taskbar,
+                        s.hwnd,
+                        s.monitor_device.clone(),
+                        s.monitor_id.clone(),
+                    )
+                })
             })
         };
-        let Some((old, widget, preferred)) = attachment else {
+        let Some((old, widget, device, id)) = attachment else {
             continue;
         };
         let taskbars = native_interop::find_taskbars();
@@ -341,21 +348,17 @@ fn spawn_taskbar_watchdog() {
                 old.0, taskbars[0].hwnd.0
             ));
             relaunch_self();
-        } else if let Some(preferred) = preferred {
-            if taskbars.iter().any(|taskbar| {
-                taskbar.hwnd != old
-                    && native_interop::taskbar_monitor_device(taskbar).as_deref()
-                        == Some(&preferred)
-            }) {
-                // An embedded child may not receive the display-change broadcast.
-                unsafe {
-                    let _ = PostMessageW(
-                        widget.to_hwnd(),
-                        WM_APP_TASKBARS_CHANGED,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+        } else if saved_taskbar_index(&taskbars, device.as_deref(), id.as_deref())
+            .is_some_and(|index| taskbars[index].hwnd != old)
+        {
+            // An embedded child may not receive the display-change broadcast.
+            unsafe {
+                let _ = PostMessageW(
+                    widget.to_hwnd(),
+                    WM_APP_TASKBARS_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
         }
     });
@@ -665,6 +668,8 @@ struct SettingsFile {
     taskbar_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     monitor_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    monitor_id: Option<String>,
     #[serde(default = "default_poll_interval")]
     poll_interval_ms: u32,
     #[serde(default = "default_adaptive_refresh")]
@@ -722,6 +727,7 @@ impl Default for SettingsFile {
             anchor_left: false,
             taskbar_index: 0,
             monitor_device: None,
+            monitor_id: None,
             poll_interval_ms: default_poll_interval(),
             adaptive_refresh: true,
             language: None,
@@ -878,6 +884,7 @@ fn save_state_settings() {
             anchor_left: s.anchor_left,
             taskbar_index: s.taskbar_index,
             monitor_device: s.monitor_device.clone(),
+            monitor_id: s.monitor_id.clone(),
             poll_interval_ms: s.poll_interval_ms,
             adaptive_refresh: s.adaptive_refresh,
             language: s
@@ -1351,25 +1358,115 @@ fn attach_to_taskbar(hwnd: HWND, taskbar: native_interop::TaskbarWindow, index: 
     true
 }
 
+/// The display a taskbar is on, as the names a saved choice is compared with.
+struct TaskbarMonitor {
+    device: Option<String>,
+    id: Option<String>,
+}
+
+impl TaskbarMonitor {
+    fn of(taskbar: &native_interop::TaskbarWindow) -> Self {
+        let device = native_interop::taskbar_monitor_device(taskbar);
+        let id = device.as_deref().and_then(native_interop::monitor_id);
+        Self { device, id }
+    }
+}
+
+/// Hardware model in a monitor interface path: `SAM7278` in `\\?\DISPLAY#SAM7278#...`.
+fn monitor_model(id: &str) -> Option<&str> {
+    id.split('#').nth(1).filter(|model| !model.is_empty())
+}
+
+/// Find the saved display. The `\\.\DISPLAYn` name is only trusted for choices saved
+/// before ids were recorded, because after a reboot it may belong to another monitor.
+fn match_saved_monitor(
+    monitors: &[TaskbarMonitor],
+    device: Option<&str>,
+    id: Option<&str>,
+) -> Option<usize> {
+    let Some(id) = id else {
+        let device = device?;
+        return monitors
+            .iter()
+            .position(|monitor| monitor.device.as_deref() == Some(device));
+    };
+    let exact = monitors.iter().position(|monitor| {
+        monitor
+            .id
+            .as_deref()
+            .is_some_and(|other| other.eq_ignore_ascii_case(id))
+    });
+    exact.or_else(|| {
+        // A new port or graphics driver changes the path but not the model. Two
+        // monitors of the same model cannot be told apart, so do not guess.
+        let model = monitor_model(id)?;
+        let mut same_model = monitors.iter().enumerate().filter(|(_, monitor)| {
+            monitor
+                .id
+                .as_deref()
+                .and_then(monitor_model)
+                .is_some_and(|other| other.eq_ignore_ascii_case(model))
+        });
+        let (index, _) = same_model.next()?;
+        same_model.next().is_none().then_some(index)
+    })
+}
+
+fn saved_taskbar_index(
+    taskbars: &[native_interop::TaskbarWindow],
+    device: Option<&str>,
+    id: Option<&str>,
+) -> Option<usize> {
+    if device.is_none() && id.is_none() {
+        return None;
+    }
+    let monitors: Vec<_> = taskbars.iter().map(TaskbarMonitor::of).collect();
+    match_saved_monitor(&monitors, device, id)
+}
+
+/// Use the primary taskbar while the saved display is missing. The saved choice is
+/// kept, so the widget returns when that display appears.
 fn preferred_taskbar_index(
     taskbars: &[native_interop::TaskbarWindow],
-    monitor_device: Option<&str>,
+    device: Option<&str>,
+    id: Option<&str>,
     legacy_index: usize,
 ) -> usize {
-    match monitor_device {
-        Some(device) => taskbars
-            .iter()
-            .position(|taskbar| {
-                native_interop::taskbar_monitor_device(taskbar).as_deref() == Some(device)
-            })
-            .unwrap_or_else(|| {
-                taskbars
-                    .iter()
-                    .position(|taskbar| taskbar.is_primary)
-                    .unwrap_or(0)
-            }),
-        None => legacy_index.min(taskbars.len().saturating_sub(1)),
+    if device.is_none() && id.is_none() {
+        return legacy_index.min(taskbars.len().saturating_sub(1));
     }
+    saved_taskbar_index(taskbars, device, id).unwrap_or_else(|| {
+        taskbars
+            .iter()
+            .position(|taskbar| taskbar.is_primary)
+            .unwrap_or(0)
+    })
+}
+
+/// Save the display the user just picked under both of its names.
+fn set_saved_monitor(state: &mut AppState, taskbar: &native_interop::TaskbarWindow) {
+    let monitor = TaskbarMonitor::of(taskbar);
+    state.monitor_device = monitor.device;
+    state.monitor_id = monitor.id;
+}
+
+/// Record the id of a display saved by an older version under its `\\.\DISPLAYn` name only.
+fn remember_monitor_id() {
+    let device = {
+        let state = lock_state();
+        state
+            .as_ref()
+            .filter(|s| s.monitor_id.is_none())
+            .and_then(|s| s.monitor_device.clone())
+    };
+    let Some(id) = device.as_deref().and_then(native_interop::monitor_id) else {
+        return;
+    };
+    diagnose::log(format!("saved display {device:?} recognized as {id}"));
+    if let Some(s) = lock_state().as_mut() {
+        s.monitor_id = Some(id);
+    }
+    save_state_settings();
 }
 
 fn refresh_taskbar_selection(hwnd: HWND) -> bool {
@@ -1377,7 +1474,7 @@ fn refresh_taskbar_selection(hwnd: HWND) -> bool {
     if taskbars.is_empty() {
         return false;
     }
-    let (preferred, legacy_index, current) = {
+    let (device, id, legacy_index, current) = {
         let state = lock_state();
         let Some(s) = state.as_ref() else {
             return false;
@@ -1385,9 +1482,15 @@ fn refresh_taskbar_selection(hwnd: HWND) -> bool {
         if s.dragging {
             return false;
         }
-        (s.monitor_device.clone(), s.taskbar_index, s.taskbar_hwnd)
+        (
+            s.monitor_device.clone(),
+            s.monitor_id.clone(),
+            s.taskbar_index,
+            s.taskbar_hwnd,
+        )
     };
-    let index = preferred_taskbar_index(&taskbars, preferred.as_deref(), legacy_index);
+    remember_monitor_id();
+    let index = preferred_taskbar_index(&taskbars, device.as_deref(), id.as_deref(), legacy_index);
     let taskbar = taskbars[index];
     current != Some(taskbar.hwnd) && attach_to_taskbar(hwnd, taskbar, index)
 }
@@ -3170,6 +3273,7 @@ pub fn run() {
                 last_update_check_unix: settings.last_update_check_unix,
                 taskbar_index: settings.taskbar_index,
                 monitor_device: settings.monitor_device.clone(),
+                monitor_id: settings.monitor_id.clone(),
                 tray_offset: settings.tray_offset,
                 anchor_left: settings.anchor_left,
                 dragging: false,
@@ -3185,6 +3289,7 @@ pub fn run() {
         let selected_index = preferred_taskbar_index(
             &taskbars,
             settings.monitor_device.as_deref(),
+            settings.monitor_id.as_deref(),
             settings.taskbar_index,
         );
         if taskbars
@@ -3196,6 +3301,7 @@ pub fn run() {
             // During login Explorer may create its taskbar after this app starts.
             SetTimer(hwnd, TIMER_TASKBAR_RETRY, 2_000, None);
         }
+        remember_monitor_id();
 
         // If not embedded, fall back to topmost popup with SetLayeredWindowAttributes
         if !embedded {
@@ -5171,7 +5277,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(s) = state.as_mut() {
                     if s.dragging {
                         s.dragging = false;
-                        Some((s.taskbar_index, s.drag_start_client_x))
+                        Some((s.taskbar_hwnd, s.drag_start_client_x))
                     } else {
                         None
                     }
@@ -5179,10 +5285,11 @@ unsafe extern "system" fn wnd_proc(
                     None
                 }
             };
-            if let Some((current_taskbar_index, drag_start_client_x)) = drag_result {
+            if let Some((current_taskbar, drag_start_client_x)) = drag_result {
                 let _ = ReleaseCapture();
                 if let Some((target_index, target_taskbar)) = taskbar_at_point(pt) {
-                    if target_index != current_taskbar_index {
+                    // Not the index: it shifts when another taskbar appears after login.
+                    if current_taskbar != Some(target_taskbar.hwnd) {
                         let new_offset = offset_for_drop_point(
                             target_taskbar.hwnd,
                             target_taskbar.rect,
@@ -5193,8 +5300,7 @@ unsafe extern "system" fn wnd_proc(
                             let mut state = lock_state();
                             if let Some(s) = state.as_mut() {
                                 s.tray_offset = new_offset;
-                                s.monitor_device =
-                                    native_interop::taskbar_monitor_device(&target_taskbar);
+                                set_saved_monitor(s, &target_taskbar);
                             }
                             drop(state);
                             position_at_taskbar();
@@ -5719,7 +5825,7 @@ fn select_settings_display(hwnd: HWND, target: HWND) {
         return;
     }
     if let Some(s) = lock_state().as_mut() {
-        s.monitor_device = native_interop::taskbar_monitor_device(&taskbar);
+        set_saved_monitor(s, &taskbar);
         s.tray_offset = 0;
     }
     save_state_settings();
@@ -6457,15 +6563,111 @@ mod tests {
         assert_eq!(restored.popup, partial.popup);
     }
 
+    const LG: &str = r"\\?\DISPLAY#GSM7714#5&3958db9a&0&UID160000#{e6f07b5f}";
+    const SAMSUNG: &str = r"\\?\DISPLAY#SAM7278#5&3958db9a&0&UID160004#{e6f07b5f}";
+    const SAMSUNG_OTHER_PORT: &str = r"\\?\DISPLAY#SAM7278#5&3958db9a&0&UID160001#{e6f07b5f}";
+
+    fn monitors(entries: &[(&str, Option<&str>)]) -> Vec<TaskbarMonitor> {
+        entries
+            .iter()
+            .map(|(device, id)| TaskbarMonitor {
+                device: Some(device.to_string()),
+                id: id.map(str::to_string),
+            })
+            .collect()
+    }
+
     #[test]
-    fn chosen_monitor_device_survives_settings_round_trip() {
+    fn chosen_monitor_survives_settings_round_trip() {
         let settings = SettingsFile {
             monitor_device: Some(r"\\.\DISPLAY2".to_string()),
+            monitor_id: Some(SAMSUNG.to_string()),
             ..SettingsFile::default()
         };
         let json = serde_json::to_string(&settings).unwrap();
         let restored: SettingsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.monitor_device, settings.monitor_device);
+        assert_eq!(restored.monitor_id, settings.monitor_id);
+    }
+
+    #[test]
+    fn saved_display_is_followed_when_reboot_renumbers_displays() {
+        let swapped = monitors(&[
+            (r"\\.\DISPLAY2", Some(LG)),
+            (r"\\.\DISPLAY1", Some(SAMSUNG)),
+        ]);
+        let device = Some(r"\\.\DISPLAY2");
+        assert_eq!(
+            match_saved_monitor(&swapped, device, Some(SAMSUNG)),
+            Some(1)
+        );
+        let lowercase = SAMSUNG.to_ascii_lowercase();
+        assert_eq!(
+            match_saved_monitor(&swapped, device, Some(&lowercase)),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn missing_saved_display_is_not_replaced_by_one_that_took_its_name() {
+        let only_lg = monitors(&[(r"\\.\DISPLAY2", Some(LG))]);
+        assert_eq!(
+            match_saved_monitor(&only_lg, Some(r"\\.\DISPLAY2"), Some(SAMSUNG)),
+            None
+        );
+    }
+
+    #[test]
+    fn saved_display_is_found_by_model_only_when_that_is_unambiguous() {
+        let moved = monitors(&[
+            (r"\\.\DISPLAY1", Some(LG)),
+            (r"\\.\DISPLAY2", Some(SAMSUNG_OTHER_PORT)),
+        ]);
+        assert_eq!(match_saved_monitor(&moved, None, Some(SAMSUNG)), Some(1));
+
+        let twins = monitors(&[
+            (r"\\.\DISPLAY1", Some(SAMSUNG_OTHER_PORT)),
+            (r"\\.\DISPLAY2", Some(SAMSUNG)),
+        ]);
+        assert_eq!(match_saved_monitor(&twins, None, Some(SAMSUNG)), Some(1));
+        let elsewhere = SAMSUNG.replace("UID160004", "UID160009");
+        assert_eq!(match_saved_monitor(&twins, None, Some(&elsewhere)), None);
+    }
+
+    #[test]
+    fn display_saved_by_an_older_version_is_still_matched_by_name() {
+        let connected = monitors(&[
+            (r"\\.\DISPLAY1", Some(LG)),
+            (r"\\.\DISPLAY2", Some(SAMSUNG)),
+            (r"\\.\DISPLAY3", None),
+        ]);
+        for (index, device) in [r"\\.\DISPLAY1", r"\\.\DISPLAY2", r"\\.\DISPLAY3"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                match_saved_monitor(&connected, Some(device), None),
+                Some(index)
+            );
+        }
+        assert_eq!(match_saved_monitor(&connected, None, None), None);
+    }
+
+    /// Runs against the displays of this computer: every taskbar must be found again by
+    /// its own id, even if the saved device name is wrong.
+    #[test]
+    fn connected_taskbars_are_found_by_their_monitor_id() {
+        let taskbars = native_interop::find_taskbars();
+        for (index, taskbar) in taskbars.iter().enumerate() {
+            let Some(id) = TaskbarMonitor::of(taskbar).id else {
+                continue;
+            };
+            println!("taskbar {index}: {id}");
+            assert_eq!(
+                saved_taskbar_index(&taskbars, Some(r"\\.\DISPLAY99"), Some(&id)),
+                Some(index)
+            );
+        }
     }
 
     #[test]
