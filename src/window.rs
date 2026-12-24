@@ -1352,7 +1352,6 @@ fn attach_to_taskbar(hwnd: HWND, taskbar: native_interop::TaskbarWindow, index: 
         s.taskbar_hwnd = Some(taskbar.hwnd);
         s.tray_notify_hwnd = tray_notify;
         s.win_event_hook = hook;
-        s.taskbar_index = index;
         s.embedded = true;
     }
     true
@@ -1397,8 +1396,8 @@ fn match_saved_monitor(
             .is_some_and(|other| other.eq_ignore_ascii_case(id))
     });
     exact.or_else(|| {
-        // A new port or graphics driver changes the path but not the model. Two
-        // monitors of the same model cannot be told apart, so do not guess.
+        // A new port or graphics driver changes the path but not the model. Of two
+        // connected monitors of the same model neither is certain, so do not guess.
         let model = monitor_model(id)?;
         let mut same_model = monitors.iter().enumerate().filter(|(_, monitor)| {
             monitor
@@ -1443,9 +1442,11 @@ fn preferred_taskbar_index(
     })
 }
 
-/// Save the display the user just picked under both of its names.
-fn set_saved_monitor(state: &mut AppState, taskbar: &native_interop::TaskbarWindow) {
+/// Save the display the user just picked. Attaching alone never changes the choice, so a
+/// temporary fallback to the primary taskbar cannot replace it.
+fn set_saved_monitor(state: &mut AppState, taskbar: &native_interop::TaskbarWindow, index: usize) {
     let monitor = TaskbarMonitor::of(taskbar);
+    state.taskbar_index = index;
     state.monitor_device = monitor.device;
     state.monitor_id = monitor.id;
 }
@@ -1521,6 +1522,17 @@ fn clamp_offset_for_taskbar(taskbar_hwnd: HWND, taskbar_rect: RECT, offset: i32)
     let tray_left = tray_left_for_taskbar(taskbar_hwnd, taskbar_rect);
     let max_offset = (tray_left - taskbar_rect.left - total_widget_width()).max(0);
     offset.clamp(0, max_offset)
+}
+
+/// The offset the widget is drawn at, which can be smaller than the saved one.
+fn shown_tray_offset() -> Option<i32> {
+    let (taskbar, offset) = {
+        let state = lock_state();
+        let s = state.as_ref()?;
+        (s.taskbar_hwnd?, s.tray_offset)
+    };
+    let rect = native_interop::get_taskbar_rect(taskbar)?;
+    Some(clamp_offset_for_taskbar(taskbar, rect, offset))
 }
 
 fn offset_for_drop_point(
@@ -4835,23 +4847,9 @@ fn position_at_taskbar() {
 
     let widget_width = total_widget_width();
     let max_offset = (tray_left - taskbar_rect.left - widget_width).max(0);
+    // Only limit what is shown. Saving it would lose the chosen position when the widget
+    // is temporarily on a narrower taskbar.
     let tray_offset = tray_offset.clamp(0, max_offset);
-    let offset_changed = {
-        let mut state = lock_state();
-        if let Some(s) = state.as_mut() {
-            if !anchor_left && s.tray_offset != tray_offset {
-                s.tray_offset = tray_offset;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    };
-    if offset_changed {
-        save_state_settings();
-    }
 
     let widget_height = sc(WIDGET_HEIGHT).min(taskbar_height);
     let y = compute_anchor_y(anchor_top, anchor_height, widget_height);
@@ -5148,6 +5146,7 @@ unsafe extern "system" fn wnd_proc(
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
+            let shown_offset = shown_tray_offset();
             let mut state = lock_state();
             if let Some(s) = state.as_mut() {
                 if s.anchor_left {
@@ -5156,7 +5155,7 @@ unsafe extern "system" fn wnd_proc(
                 s.dragging = true;
                 s.drag_start_mouse_x = pt.x;
                 s.drag_start_client_x = client_x;
-                s.drag_start_offset = s.tray_offset;
+                s.drag_start_offset = shown_offset.unwrap_or(s.tray_offset);
             }
             SetCapture(hwnd);
             LRESULT(0)
@@ -5300,7 +5299,7 @@ unsafe extern "system" fn wnd_proc(
                             let mut state = lock_state();
                             if let Some(s) = state.as_mut() {
                                 s.tray_offset = new_offset;
-                                set_saved_monitor(s, &target_taskbar);
+                                set_saved_monitor(s, &target_taskbar, target_index);
                             }
                             drop(state);
                             position_at_taskbar();
@@ -5825,7 +5824,7 @@ fn select_settings_display(hwnd: HWND, target: HWND) {
         return;
     }
     if let Some(s) = lock_state().as_mut() {
-        set_saved_monitor(s, &taskbar);
+        set_saved_monitor(s, &taskbar, index);
         s.tray_offset = 0;
     }
     save_state_settings();
