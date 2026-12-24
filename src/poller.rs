@@ -1221,16 +1221,39 @@ fn fetch_antigravity_cli_usage_with_backoff(
     }
 
     let outcome = fetch_antigravity_cli_usage(path, group);
-    let failure = outcome.error().map(|error| AntigravityCliFailure {
-        at: std::time::Instant::now(),
-        error,
-        // Read again: the CLI may have rewritten its own credentials while it ran.
-        credentials: antigravity_credential_watch_signature(),
-    });
+    let signed_in_meanwhile = credentials != antigravity_credential_watch_signature();
+    let (outcome, failure) =
+        settle_antigravity_cli_outcome(outcome, credentials, signed_in_meanwhile);
     if let Ok(mut last) = ANTIGRAVITY_CLI_FAILURE.lock() {
         *last = failure;
     }
     outcome
+}
+
+/// Decide what to report and which failure to remember. If the credentials changed while
+/// the CLI ran, its failure describes the old sign-in: do not back off, and do not report a
+/// required login, because that would pause polling until the next credential change.
+fn settle_antigravity_cli_outcome(
+    outcome: AntigravityCliOutcome,
+    credentials: String,
+    credentials_changed: bool,
+) -> (AntigravityCliOutcome, Option<AntigravityCliFailure>) {
+    match (outcome.error(), credentials_changed) {
+        (None, _) => (outcome, None),
+        (Some(PollError::AuthRequired), true) => (
+            AntigravityCliOutcome::Failed(PollError::RequestFailed),
+            None,
+        ),
+        (Some(_), true) => (outcome, None),
+        (Some(error), false) => (
+            outcome,
+            Some(AntigravityCliFailure {
+                at: std::time::Instant::now(),
+                error,
+                credentials,
+            }),
+        ),
+    }
 }
 
 fn fetch_antigravity_cli_usage(path: PathBuf, group: Option<&str>) -> AntigravityCliOutcome {
@@ -2711,6 +2734,35 @@ mod tests {
                 error == PollError::AuthRequired
             );
         }
+    }
+
+    #[test]
+    fn antigravity_sign_in_during_a_cli_lookup_is_not_reported_as_required_login() {
+        let settle = |outcome, changed| {
+            let (outcome, failure) =
+                settle_antigravity_cli_outcome(outcome, "before".into(), changed);
+            (outcome.error(), failure.map(|failure| failure.error))
+        };
+        let auth = || AntigravityCliOutcome::AuthRequired;
+        let timeout = || AntigravityCliOutcome::Failed(PollError::NetworkUnavailable);
+        assert_eq!(settle(auth(), true), (Some(PollError::RequestFailed), None));
+        assert_eq!(
+            settle(auth(), false),
+            (Some(PollError::AuthRequired), Some(PollError::AuthRequired))
+        );
+        assert_eq!(
+            settle(timeout(), true),
+            (Some(PollError::NetworkUnavailable), None)
+        );
+        assert_eq!(
+            settle(timeout(), false),
+            (
+                Some(PollError::NetworkUnavailable),
+                Some(PollError::NetworkUnavailable)
+            )
+        );
+        let usage = AntigravityCliOutcome::Usage(UsageData::default());
+        assert_eq!(settle(usage, false), (None, None));
     }
 
     #[test]
